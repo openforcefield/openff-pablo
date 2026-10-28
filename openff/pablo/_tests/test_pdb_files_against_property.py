@@ -827,12 +827,15 @@ def test_unmatched_residues_give_clear_error(
                 str(path),
                 "could not be identified from the provided residue library:",
                 "  A:CYS#221 (l1-11): No matching residue definitions:",
-                "    ├─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
-                "    ╰─ CYSTEINE didn't match: Missing leaving atoms (HXT, OXT) are not explained by these combinations of bonds to other residues",
+                "    ├─ CYSTEINE ··→ didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE     didn't match: Missing leaving atoms (HXT, OXT) are not explained by these combinations of bonds to other residues (all other link and crosslink combinations)",
                 "",
                 "  A:CYS#222 (l12-23): No matching residue definitions:",
-                "    ├─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
-                "    ╰─ CYSTEINE didn't match: Missing leaving atoms (H2) are not explained by these combinations of bonds to other residues",
+                "    ├─ CYSTEINE ←·· didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE     didn't match: Missing leaving atoms (H2) are not explained by these combinations of bonds to other residues (all other link and crosslink combinations)",
+                "",
+                "Key: ← link to previous residue, × crosslink, → link to next residue,"
+                + " · not formed",
             ],
         )
 
@@ -1464,3 +1467,46 @@ class TestMultipleLinkagesOnSameAtom:
             2283,  # CYS CB
             9009,  # CYS HG
         }
+
+
+def test_conflicting_residue_definitions_give_clear_error():
+    path = get_test_data_path("3cu9_vicinal_disulfide.pdb").absolute()
+    cysteine = unwrap(
+        resdef for resdef in STD_CCD_CACHE["CYS"] if resdef.description == "CYSTEINE"
+    )
+    # Same atoms and bonds to other residues as cysteine, but a different net
+    # charge, so both match every cysteine and disagree on its chemistry
+    alkoxide = cysteine.replace(
+        description="CYSTEINE ALKOXIDE",
+        atoms=(
+            atom.replace(charge=-1) if atom.name == "O" else atom
+            for atom in cysteine.atoms
+        ),
+        bonds=(
+            bond.replace(order=1) if {bond.atom1, bond.atom2} == {"C", "O"} else bond
+            for bond in cysteine.bonds
+        ),
+    )
+
+    with pytest.raises(PdbResidueMatchError) as excinfo:
+        topology_from_pdb(path, residue_library={"CYS": [cysteine, alkoxide]})
+
+    assert str(excinfo.value) == "\n".join(
+        [
+            "some residues could not be identified",
+            "A topology cannot be created without chemical information for every",
+            "atom and bond. The following residues present in PDB file",
+            str(path),
+            "could not be identified from the provided residue library:",
+            "  A:CYS#221 (l1-11): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ·×→",
+            "    ╰─ CYSTEINE ALKOXIDE ·×→",
+            "",
+            "  A:CYS#222 (l12-23): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ←×·",
+            "    ╰─ CYSTEINE ALKOXIDE ←×·",
+            "",
+            "Key: ← link to previous residue, × crosslink, → link to next residue,"
+            + " · not formed",
+        ],
+    )

@@ -868,9 +868,7 @@ class PdbData:
                 line = self.line_no[i]
                 logger.info(
                     "    Multiple possible prior linking bond partners"
-                    + f" found in CONECT records for residue {res} ({line});"
-                    + " ignoring all and proceeding with standard linkage"
-                    + "analysis",
+                    + f" found in CONECT records for residue {res} ({line})",
                 )
                 continue
             elif len(conect_partners) != 1:
