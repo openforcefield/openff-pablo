@@ -16,6 +16,7 @@ __all__ = [
 ]
 
 
+import dataclasses
 import itertools
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
@@ -27,9 +28,8 @@ from openff.pablo._matching import (
     ResidueMatch,
     ResidueMismatch,
     SuccessfulMatch,
-    only_matched,
 )
-from openff.pablo._utils import flatten
+from openff.pablo._utils import flatten, unwrap
 from openff.pablo.ccd._ccdcache import CcdCache
 from openff.pablo.exceptions import (
     MissingAtomError,
@@ -38,7 +38,7 @@ from openff.pablo.exceptions import (
     ResidueValidationError,
     UnknownOrAmbiguousSerialInConectError,
 )
-from openff.pablo.residue import ResidueDefinition
+from openff.pablo.residue import ResidueDefinition, _Linkages
 
 if TYPE_CHECKING:
     from openff.pablo._pdb_data import PdbData
@@ -55,6 +55,127 @@ def _format_linenos(data: "PdbData", res_atom_idcs: Sequence[int]) -> str:
         return f"l{first}-{last}"
     else:
         return f"l{first}"
+
+
+def _collapse_mismatches[T: MismatchProtocol | SuccessfulMatch](
+    residue_errors: Sequence[T],
+) -> list[T]:
+    """
+    Merge mismatches that differ only in the linkages they reject.
+
+    Mismatches of the same type, residue definition and reason are replaced by
+    the first of them, carrying the linkages of all of them. Order is otherwise
+    preserved.
+    """
+    collapsed: list[T] = []
+    mismatch_positions: dict[tuple[type, ResidueDefinition, str], int] = {}
+    for err in residue_errors:
+        if not isinstance(err, ResidueMismatch):
+            collapsed.append(err)
+            continue
+        key = (type(err), err.residue_definition, err.reason)
+        if key not in mismatch_positions:
+            mismatch_positions[key] = len(collapsed)
+            collapsed.append(err)
+            continue
+        position = mismatch_positions[key]
+        earlier = collapsed[position]
+        assert isinstance(earlier, ResidueMismatch)
+        collapsed[position] = dataclasses.replace(
+            earlier,
+            linkages=earlier.linkages | err.linkages,
+        )
+    return collapsed
+
+
+def _other_linkages(
+    err: ResidueMismatch,
+    residue_errors: Sequence[MismatchProtocol | SuccessfulMatch],
+) -> list[frozenset[_Linkages]]:
+    """The linkages of the other mismatches to ``err``'s residue definition"""
+    return [
+        other.linkages
+        for other in residue_errors
+        if other is not err
+        and isinstance(other, ResidueMismatch)
+        and other.residue_definition == err.residue_definition
+    ]
+
+
+def _is_all_other_linkages(
+    err: ResidueMismatch,
+    residue_errors: Sequence[MismatchProtocol | SuccessfulMatch],
+) -> bool:
+    """
+    Whether ``err`` rejects every linkage the definition's other mismatches don't.
+
+    True only if every other mismatch to the same residue definition rejects a
+    single linkage, ``err`` rejects several, and together they reject every
+    linkage of the definition exactly once.
+    """
+    other_linkages = _other_linkages(err, residue_errors)
+    if len(err.linkages) < 2 or len(other_linkages) == 0:
+        return False
+    singles = frozenset(flatten(other_linkages))
+    return (
+        all(len(other) == 1 for other in other_linkages)
+        and len(singles) == len(other_linkages)
+        and singles.isdisjoint(err.linkages)
+        and singles | err.linkages
+        == frozenset(err.residue_definition._linkage_combinations)
+    )
+
+
+def _order_all_other_linkages_last[T: MismatchProtocol | SuccessfulMatch](
+    residue_errors: Sequence[T],
+) -> list[T]:
+    """
+    Move each "all other linkages" mismatch after its definition's other mismatches.
+    """
+    ordered = list(residue_errors)
+    for err in residue_errors:
+        if not (
+            isinstance(err, ResidueMismatch)
+            and _is_all_other_linkages(err, residue_errors)
+        ):
+            continue
+        ordered.pop(next(i for i, other in enumerate(ordered) if other is err))
+        last_other = max(
+            i
+            for i, other in enumerate(ordered)
+            if isinstance(other, ResidueMismatch)
+            and other.residue_definition == err.residue_definition
+        )
+        ordered.insert(last_other + 1, err)
+    return ordered
+
+
+def _report_linkages(
+    residue_definition: ResidueDefinition,
+    linkages: frozenset[_Linkages],
+    all_other_linkages: bool,
+) -> tuple[str, str, bool]:
+    """
+    The aligned column and the trailing text describing ``linkages``, and
+    whether either uses bond symbols
+
+    If ``all_other_linkages`` is true, ``linkages`` is described as all the
+    linkages that the residue definition's other mismatches don't reject.
+    """
+    if len(linkages) == 0:
+        return "   ", "", False
+    if len(linkages) == 1:
+        return unwrap(linkages).report(), "", True
+    if linkages == frozenset(residue_definition._linkage_combinations):
+        return "   ", " (all link and crosslink combinations)", False
+    if all_other_linkages:
+        return "   ", " (all other link and crosslink combinations)", False
+    reports = [
+        combination.report()
+        for combination in residue_definition._linkage_combinations
+        if combination in linkages
+    ]
+    return "   ", f" ({', '.join(reports)})", True
 
 
 def create_pdb_residue_match_error(
@@ -77,6 +198,7 @@ def create_pdb_residue_match_error(
         "could not be identified from the provided residue library:",
     ]
     missing_resnames: set[str] = set()
+    shows_bond_symbols = False
 
     for residue_errors in errors:
         if len(residue_errors) == 0:
@@ -89,16 +211,6 @@ def create_pdb_residue_match_error(
 
         if isinstance(prototype_residue_error, MismatchProtocol):
             missing_resnames.add(data.res_name[i])
-
-        expects_crosslinks = [
-            err.expects_crosslink for err in only_matched(residue_errors)
-        ]
-        expects_posteriors = [
-            err.expects_posterior_bond for err in only_matched(residue_errors)
-        ]
-        expects_priors = [
-            err.expects_prior_bond for err in only_matched(residue_errors)
-        ]
 
         residue_mismatch_resdef_description_lens = sorted(
             [
@@ -121,21 +233,6 @@ def create_pdb_residue_match_error(
             msg.append(
                 f"  {resid} ({src}): Multiple conflicting residue definition matches:",
             )
-            consensus_expects_start = (
-                f"    │{' ' * (max_padding - 10)} Every match expects "
-            )
-            if all(expects_crosslinks):
-                msg.append(consensus_expects_start + "crosslink")
-            elif not any(expects_crosslinks):
-                msg.append(consensus_expects_start + "no crosslink")
-            if all(expects_priors):
-                msg.append(consensus_expects_start + "prior bond")
-            elif not any(expects_priors):
-                msg.append(consensus_expects_start + "no prior bond")
-            if all(expects_posteriors):
-                msg.append(consensus_expects_start + "posterior bond")
-            elif not any(expects_posteriors):
-                msg.append(consensus_expects_start + "no posterior bond")
         elif (
             isinstance(prototype_residue_error, NoResidueDefinitions)
             and len(residue_errors) == 1
@@ -144,50 +241,30 @@ def create_pdb_residue_match_error(
         else:
             msg.append(f"  {resid} ({src}): No matching residue definitions:")
 
-        for err in sorted(residue_errors, key=lambda x: str(type(x))):
+        collapsed_errors = _order_all_other_linkages_last(
+            _collapse_mismatches(sorted(residue_errors, key=lambda x: str(type(x)))),
+        )
+        for err in collapsed_errors:
             if isinstance(err, NoResidueDefinitions):
                 continue
             elif isinstance(err, ResidueMatch):
                 desc = err.residue_definition.description
                 padding = max(0, max_padding - len(desc))
-                expects = ", ".join(
-                    flatten(
-                        [
-                            (
-                                ("crosslink",)
-                                if err.expects_crosslink
-                                and not all(expects_crosslinks)
-                                and any(expects_crosslinks)
-                                else ()
-                            ),
-                            (
-                                ("posterior bond",)
-                                if err.expects_posterior_bond
-                                and not all(expects_posteriors)
-                                and any(expects_posteriors)
-                                else ()
-                            ),
-                            (
-                                ("prior bond",)
-                                if err.expects_prior_bond
-                                and not all(expects_priors)
-                                and any(expects_priors)
-                                else ()
-                            ),
-                        ],
-                    ),
-                )
-                if expects == "":
-                    expects = "no other linkages"
-                msg.append(
-                    f"    ├─ {desc}{' ' * padding}: expects {expects}",
-                )
+                msg.append(f"    ├─ {desc}{' ' * padding} {err.linkages.report()}")
+                shows_bond_symbols = True
             elif isinstance(err, ResidueMismatch):
                 desc = err.residue_definition.description
                 padding = max(0, max_padding - len(desc))
-                msg.append(
-                    f"    ├─ {desc}{' ' * padding} " + f"didn't match: {err.reason}",
+                column, linkages, uses_symbols = _report_linkages(
+                    err.residue_definition,
+                    err.linkages,
+                    _is_all_other_linkages(err, collapsed_errors),
                 )
+                msg.append(
+                    f"    ├─ {desc}{' ' * padding} {column} didn't match:"
+                    + f" {err.reason}{linkages}",
+                )
+                shows_bond_symbols |= uses_symbols
             else:
                 msg.append(f"    ├ {err.description}")
 
@@ -198,6 +275,15 @@ def create_pdb_residue_match_error(
 
     if msg[-1] == "":
         msg = msg[:-1]
+
+    if shows_bond_symbols:
+        msg.extend(
+            [
+                "",
+                "Key: ← link to previous residue, × crosslink, → link to next residue,"
+                + " · not formed",
+            ],
+        )
 
     def format_atom(i: int) -> str:
         return f"{data.chain_id[i]}:{data.res_name[i]}{data.res_seq[i]}.{data.name[i]} (l{data.line_no[i]})"
