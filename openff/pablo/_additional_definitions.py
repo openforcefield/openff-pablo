@@ -179,11 +179,13 @@ def _map_resdef_to_graph(
     n_successful_mappings = 0
     for i, resdef_graph in enumerate(resdef_graphs):
         logger.debug(f"  Finding mappings for graph {i}")
+        linkages = resdef_graph.attrs
         for mapping in _get_all_mappings(data, pdb_graph, resdef_graph, atoms, bonds):
             n_successful_mappings += 1
             new_mapping = AdditionalDefMatch.from_mapping(
                 mapping,
                 resdef,
+                linkages,
             )
             # Discard the new mapping if it would assign the same chemistry as
             # an existing mapping
