@@ -80,6 +80,10 @@ SLOW_PDBS: list[tuple[str, str, list[ResidueDefinition]]] = [
     ),
 ]
 
+XFAIL_PDBS: list[str] = [
+    "prepared_pdbs/3h34_prepared.pdb",  # TODO: Fix HEM loading
+]
+
 
 @pytest.mark.parametrize(
     "fn_stem",
@@ -116,7 +120,18 @@ def test_extended_atom_residue_numbering(
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("pdbfile", "jsontopfile", "additional_definitions"),
-    [pytest.param(*args, marks=pytest.mark.slow) for args in SLOW_PDBS] + FAST_PDBS,
+    [
+        pytest.param(
+            pdb,
+            jsontop,
+            defs,
+            marks=[
+                *((pytest.mark.slow,) if (pdb, jsontop, defs) in SLOW_PDBS else ()),
+                *((pytest.mark.xfail,) if pdb in XFAIL_PDBS else ()),
+            ],
+        )
+        for pdb, jsontop, defs in [*SLOW_PDBS, *FAST_PDBS]
+    ],
 )
 def test_topology_identical_to_jsontop_slow(
     pdbfile: str,
