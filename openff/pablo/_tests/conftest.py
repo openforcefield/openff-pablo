@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 from openff.toolkit import Molecule, Topology
 
+from openff.pablo import STD_CCD_CACHE
 from openff.pablo._pdb_data import PdbData, ResidueMatch
-from openff.pablo._tests.utils import get_test_data_path
+from openff.pablo._tests.utils import get_test_data_path, only_match
 from openff.pablo.ccd import CcdCache
 from openff.pablo.chem import DISULFIDE_BOND, PEPTIDE_BOND
 from openff.pablo.residue import AtomDefinition, BondDefinition, ResidueDefinition
@@ -13,7 +14,7 @@ from openff.pablo.residue import AtomDefinition, BondDefinition, ResidueDefiniti
 
 @pytest.fixture(
     params=[
-        "5ap1_prepared.pdb",
+        "5ap1_nosol.pdb",
         "prepared_pdbs/193l_prepared.pdb",
         "prepared_pdbs/2zuq_prepared.pdb",
         "prepared_pdbs/2hi7_prepared.pdb",
@@ -359,25 +360,65 @@ def gly_def_zwitterionic() -> ResidueDefinition:
 
 
 @pytest.fixture
+def leaving_linking_atom_def() -> ResidueDefinition:
+    # O1 is the posterior linking atom, but also leaves when C1 crosslinks
+    return ResidueDefinition.from_smiles(
+        "[N:1]([H:4])([H:5])[C:2]([H:6])([H:7])[O:3][H:8]",
+        atom_names={
+            1: "N1",
+            2: "C1",
+            3: "O1",
+            4: "HN1",
+            5: "HN2",
+            6: "HC1",
+            7: "HC2",
+            8: "HO1",
+        },
+        residue_name="LLA",
+        linking_bond=BondDefinition.with_defaults("O1", "N1"),
+        crosslink=BondDefinition.with_defaults("C1", "X"),
+        leaving_atoms=[3, 8],
+    )
+
+
+@pytest.fixture
+def shared_linking_atom_def() -> ResidueDefinition:
+    # C1 is both the posterior linking atom and the crosslinking atom, and
+    # both bonds would remove HC3
+    return ResidueDefinition.from_smiles(
+        "[N:1]([H:3])([H:4])[C:2]([H:5])([H:6])[H:7]",
+        atom_names={
+            1: "N1",
+            2: "C1",
+            3: "HN1",
+            4: "HN2",
+            5: "HC1",
+            6: "HC2",
+            7: "HC3",
+        },
+        residue_name="SLA",
+        linking_bond=BondDefinition.with_defaults("C1", "N1"),
+        crosslink=BondDefinition.with_defaults("C1", "X"),
+        leaving_atoms=[4, 7],
+    )
+
+
+@pytest.fixture
 def cys_match(cys_def: ResidueDefinition) -> ResidueMatch:
-    return ResidueMatch(
+    return only_match(
         residue_definition=cys_def,
-        crosslink_idcs=None,
         index_to_atomdef={i: atom for i, atom in enumerate(cys_def.atoms)},
-        vsite_idcs=(),
     )
 
 
 @pytest.fixture
 def cys_match_no_leaving(cys_def: ResidueDefinition) -> ResidueMatch:
     counter = iter(range(len(cys_def.atoms)))
-    return ResidueMatch(
+    return only_match(
         residue_definition=cys_def,
-        crosslink_idcs=None,
         index_to_atomdef={
             next(counter): atom for atom in cys_def.atoms if not atom.leaving
         },
-        vsite_idcs=(),
     )
 
 
@@ -386,25 +427,21 @@ def cys_match_no_leaving_deprotonated_sidechain(
     cys_def_deprotonated_sidechain: ResidueDefinition,
 ) -> ResidueMatch:
     counter = iter(range(len(cys_def_deprotonated_sidechain.atoms)))
-    return ResidueMatch(
+    return only_match(
         residue_definition=cys_def_deprotonated_sidechain,
-        crosslink_idcs=None,
         index_to_atomdef={
             next(counter): atom
             for atom in cys_def_deprotonated_sidechain.atoms
             if not atom.leaving
         },
-        vsite_idcs=(),
     )
 
 
 @pytest.fixture
 def hoh_match(hoh_def: ResidueDefinition) -> ResidueMatch:
-    return ResidueMatch(
+    return only_match(
         residue_definition=hoh_def,
-        crosslink_idcs=None,
         index_to_atomdef={i: atom for i, atom in enumerate(hoh_def.atoms)},
-        vsite_idcs=(),
     )
 
 
@@ -418,3 +455,87 @@ def hoh_match(hoh_def: ResidueDefinition) -> ResidueMatch:
 )
 def any_match(request: pytest.FixtureRequest) -> ResidueMatch:
     return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def ytf_carboxy_crosslink_library() -> CcdCache:
+    """
+    The standard library plus YTF from PDB 2B0F, crosslinked to cysteine SG.
+
+    YTF's crosslinking atom ``C`` is also the posterior atom of its peptide
+    linking bond, so both bonds share the leaving fragment ``{H11}``.
+    """
+    residue_library = STD_CCD_CACHE
+
+    # Set up crosslink from a cysteine SG to a YTF C
+    carboxy_crosslink = BondDefinition(
+        atom1="SG",
+        atom2="C",
+        order=1,
+        aromatic=False,
+        stereo=None,
+    )
+
+    # Set up cysteine with a YTF carboxy crosslink
+    residue_library = residue_library.with_(
+        resdef.replace(
+            description=f"{resdef.description} CARBOXY CROSSLINK",
+            crosslink=carboxy_crosslink,
+        )
+        for resdef in residue_library["CYS"]
+    )
+
+    # Set up non-canonical residue YTF from HRV3C-LEALFQ (PDB 2B0F)
+    residue_library = residue_library.with_(
+        [
+            ResidueDefinition.from_smiles(
+                mapped_smiles=(
+                    "[C:1]([C:2]([O:3][C:4](=[O:5])[C:6]([C:7]([C@:8]([C:9]([C:10]"
+                    "([C:11](=[O:12])[N:13]([H:29])[H:30])([H:27])[H:28])([H:25])"
+                    "[H:26])([N:14]([H:31])[H:32])[H:24])([H:22])[H:23])([H:20])"
+                    "[H:21])([H:18])[H:19])([H:15])([H:16])[H:17]"
+                ),
+                atom_names={
+                    1: "CJ2",
+                    2: "CJ1",
+                    3: "OX9",
+                    4: "CX7",
+                    5: "OX8",
+                    6: "CX6",
+                    7: "C",
+                    8: "CA",
+                    9: "CB",
+                    10: "CG",
+                    11: "CD",
+                    12: "OE1",
+                    13: "NE2",
+                    14: "N",
+                    15: "H6",
+                    16: "H7",
+                    17: "H8",
+                    18: "H4",
+                    19: "H5",
+                    20: "H3",
+                    21: "H31",
+                    22: "H1",
+                    23: "H11",
+                    24: "HA",
+                    25: "HB2",
+                    26: "HB3",
+                    27: "HG2",
+                    28: "HG3",
+                    29: "HE21",
+                    30: "HE22",
+                    31: "H",
+                    32: "H2",
+                },
+                residue_name="YTF",
+                description="ethyl (4~{S})-4,7-bis(azanyl)-7-oxidanylidene-heptanoate",
+                linking_bond=PEPTIDE_BOND,
+                crosslink=carboxy_crosslink.flipped(),
+                leaving_atoms=[23, 32],
+            ),
+        ],
+    )
+
+    return residue_library

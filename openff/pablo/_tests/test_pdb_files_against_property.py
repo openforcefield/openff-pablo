@@ -827,10 +827,15 @@ def test_unmatched_residues_give_clear_error(
                 str(path),
                 "could not be identified from the provided residue library:",
                 "  A:CYS#221 (l1-11): No matching residue definitions:",
-                "    ╰─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE ··→ didn't match: found CONECT record that could not be matched with a bond",
+                "                *** didn't match: Missing leaving atoms (HXT, OXT) are not explained by these combinations of bonds to other residues",
                 "",
                 "  A:CYS#222 (l12-23): No matching residue definitions:",
-                "    ╰─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE ←·· didn't match: found CONECT record that could not be matched with a bond",
+                "                *** didn't match: Missing leaving atoms (H2) are not explained by these combinations of bonds to other residues",
+                "",
+                "Key: ← link to previous residue, × crosslink, → link to next residue,"
+                + " · not formed, *** several combinations",
             ],
         )
 
@@ -1204,3 +1209,221 @@ def test_semaglutide_with_crosslink(tmp_ccd_cache: CcdCache):
     )
 
     assert topology.n_molecules == 1
+
+
+ALKYNE_CAPS = (
+    "C#CCCC(=O)[O:1][H:2]",
+    "[H:1]NCC#C",
+)
+ALKYNE_CAPPED_PEPTIDE = "C#CCCC(=O)N[C@@H](C)C(=O)N[C@@H](C)C(=O)NCC#C"
+
+
+# Peptides bonded by CONECT records to residues with no definitions. Atom names
+# in the undefined residues are deliberately not the canonical partner names
+# of a peptide bond, so the bonds can only come from the CONECT records.
+@pytest.mark.parametrize(
+    ("filename", "undefined_residue_smiles", "molecule_smiles", "error_lines"),
+    [
+        pytest.param(
+            "alkyne_capped_peptide.pdb",
+            ALKYNE_CAPS,
+            ALKYNE_CAPPED_PEPTIDE,
+            [
+                "  A:UNL#1 (l4-14): No residue definitions",
+                "  A:UNL#4 (l35-42): No residue definitions",
+            ],
+            id="linear",
+        ),
+        pytest.param(
+            "alkyne_capped_peptide_hetatm_after_ter.pdb",
+            ALKYNE_CAPS,
+            ALKYNE_CAPPED_PEPTIDE,
+            [
+                "  A:UNL#1 (l3-13): No residue definitions",
+                "  A:UNL#4 (l35-42): No residue definitions",
+            ],
+            id="cap_after_ter",
+        ),
+        pytest.param(
+            "linker_cyclised_peptide.pdb",
+            ["[H:1]NCc1ccc(cc1)C(=O)[O:2][H:3]"],
+            "O=C1N[C@@H](C)C(=O)N[C@@H](C)C(=O)N[C@@H](C)C(=O)NCc2ccc1cc2",
+            ["  A:UNL#4 (l34-50): No residue definitions"],
+            id="cyclic",
+        ),
+    ],
+)
+def test_peptide_bonded_to_undefined_residues(
+    tmp_ccd_cache: CcdCache,
+    filename: str,
+    undefined_residue_smiles: Sequence[str],
+    molecule_smiles: str,
+    error_lines: Sequence[str],
+):
+    """Only the undefined residues are reported, and the peptide loads once they are defined"""
+    path = get_test_data_path(filename).absolute()
+
+    def check_err(err: PdbResidueMatchError) -> bool:
+        expected_error = "\n".join(
+            [
+                "some residues could not be identified",
+                "A topology cannot be created without chemical information for every",
+                "atom and bond. The following residues present in PDB file",
+                str(path),
+                "could not be identified from the provided residue library:",
+                "\n\n".join(error_lines),
+            ],
+        )
+
+        assert err.args[0] == expected_error
+        return True
+
+    with pytest.raises(PdbResidueMatchError, check=check_err):
+        topology_from_pdb(path, residue_library=tmp_ccd_cache)
+
+    top = topology_from_pdb(
+        path,
+        residue_library=tmp_ccd_cache,
+        additional_definitions=[
+            ResidueDefinition.anon_from_smiles_marked_leaving(smiles)
+            for smiles in undefined_residue_smiles
+        ],
+    )
+
+    top_mol = unwrap(top.molecules)
+    assert isinstance(top_mol, Molecule)
+    assert top_mol.is_isomorphic_with(Molecule.from_smiles(molecule_smiles))
+
+
+class TestMultipleLinkagesOnSameAtom:
+    def test_2b0f_crosslink_on_same_atom_as_linking_loads(
+        self,
+        ytf_carboxy_crosslink_library: CcdCache,
+    ):
+        pdb_path = get_test_data_path("2B0F.pdb").absolute()
+
+        # Load the ACE-YTF-CYS PDB file
+        topology_from_pdb(pdb_path, residue_library=ytf_carboxy_crosslink_library)
+
+    def test_2b0f_crosslink_on_same_atom_as_linking_loads_with_resdef_atom_rename(
+        self,
+        ytf_carboxy_crosslink_library: CcdCache,
+    ):
+        pdb_path = get_test_data_path("2B0F.pdb").absolute()
+
+        residue_library = ytf_carboxy_crosslink_library.with_replaced(
+            {
+                "YTF": [
+                    resdef.replace(
+                        atoms=(
+                            atom if atom.name != "C" else atom.replace(name="CX1")
+                            for atom in resdef.atoms
+                        ),
+                        bonds=(
+                            bond.replace(
+                                atom1="CX1" if bond.atom1 == "C" else bond.atom1,
+                                atom2="CX1" if bond.atom2 == "C" else bond.atom2,
+                            )
+                            for bond in resdef.bonds
+                        ),
+                        crosslink=resdef.crosslink.replace(atom1="CX1"),
+                    )
+                    for resdef in ytf_carboxy_crosslink_library["YTF"]
+                    if resdef.crosslink is not None and resdef.crosslink.atom1 == "C"
+                ],
+            },
+        ).with_(
+            resdef.replace(
+                crosslink=resdef.crosslink.replace(atom2="CX1"),
+            )
+            for resdef in ytf_carboxy_crosslink_library["CYS"]
+            if resdef.crosslink is not None and resdef.crosslink.atom2 == "C"
+        )
+
+        # Load the ACE-YTF-CYS PDB file
+        topology_from_pdb(pdb_path, residue_library=residue_library)
+
+    def test_2b0f_crosslink_on_same_atom_as_linking_with_next_residue_is_rejected(
+        self,
+        ytf_carboxy_crosslink_library: CcdCache,
+    ):
+        # 2B0F model 1 with GLN A 182 O restored and NMA B 8 appended after YTF B 7,
+        # so YTF C is CONECTed to both CYS A 146 SG and NMA N. Both bonds consume
+        # the same single leaving atom (H11), so YTF can form only one of them
+        # and must fail to match rather than produce a pentavalent carbon.
+        pdb_path = get_test_data_path("2B0F_ytf_nma.pdb").absolute()
+
+        with pytest.raises(PdbResidueMatchError, match="B:YTF#7"):
+            topology_from_pdb(pdb_path, residue_library=ytf_carboxy_crosslink_library)
+
+    def test_2b0f_crosslink_on_same_atom_as_linking_without_crosslink_forms_linking_bond(
+        self,
+        ytf_carboxy_crosslink_library: CcdCache,
+    ):
+        # Same as 2B0F_ytf_nma.pdb, but without the CYS A 146 SG - YTF B 7 C CONECT
+        # and with HG restored to CYS A 146. YTF C's leaving atom (H11) is consumed
+        # by the peptide bond to NMA B 8 alone, and no crosslink is formed.
+        pdb_path = get_test_data_path("2B0F_ytf_nma_no_crosslink.pdb").absolute()
+
+        topology = topology_from_pdb(
+            pdb_path,
+            residue_library=ytf_carboxy_crosslink_library,
+        )
+
+        serial_to_atom = {atom.metadata["atom_serial"]: atom for atom in topology.atoms}
+        ytf_c = serial_to_atom[2929]
+        cys_sg = serial_to_atom[2284]
+
+        assert {atom.metadata["atom_serial"] for atom in ytf_c.bonded_atoms} == {
+            2923,  # YTF CA
+            2930,  # YTF CX6
+            2944,  # YTF H1
+            9002,  # NMA N
+        }
+        assert {atom.metadata["atom_serial"] for atom in cys_sg.bonded_atoms} == {
+            2283,  # CYS CB
+            9009,  # CYS HG
+        }
+
+
+def test_conflicting_residue_definitions_give_clear_error():
+    path = get_test_data_path("3cu9_vicinal_disulfide.pdb").absolute()
+    cysteine = unwrap(
+        resdef for resdef in STD_CCD_CACHE["CYS"] if resdef.description == "CYSTEINE"
+    )
+    # Same atoms and bonds to other residues as cysteine, but a different net
+    # charge, so both match every cysteine and disagree on its chemistry
+    alkoxide = cysteine.replace(
+        description="CYSTEINE ALKOXIDE",
+        atoms=(
+            atom.replace(charge=-1) if atom.name == "O" else atom
+            for atom in cysteine.atoms
+        ),
+        bonds=(
+            bond.replace(order=1) if {bond.atom1, bond.atom2} == {"C", "O"} else bond
+            for bond in cysteine.bonds
+        ),
+    )
+
+    with pytest.raises(PdbResidueMatchError) as excinfo:
+        topology_from_pdb(path, residue_library={"CYS": [cysteine, alkoxide]})
+
+    assert str(excinfo.value) == "\n".join(
+        [
+            "some residues could not be identified",
+            "A topology cannot be created without chemical information for every",
+            "atom and bond. The following residues present in PDB file",
+            str(path),
+            "could not be identified from the provided residue library:",
+            "  A:CYS#221 (l1-11): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ·×→",
+            "    ╰─ CYSTEINE ALKOXIDE ·×→",
+            "",
+            "  A:CYS#222 (l12-23): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ←×·",
+            "    ╰─ CYSTEINE ALKOXIDE ←×·",
+            "",
+            "Key: ← link to previous residue, × crosslink, → link to next residue,"
+            + " · not formed, *** several combinations",
+        ],
+    )

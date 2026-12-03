@@ -55,6 +55,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+type PdbGraph = Graph[int, tuple[int, int], None]
+
 
 @dataclass
 class PdbData:
@@ -599,14 +601,16 @@ class PdbData:
         self,
         res_atom_idcs: Collection[int],
         residue_definition: ResidueDefinition,
-    ) -> PossibleResidueMatch:
+    ) -> Sequence[PossibleResidueMatch]:
         """
         Check if a set of atom indices matches a given residue definition.
 
         This performs a name-based match; connectivity-based matches occur
         later. Virtual sites are strictly enforced to match the residue
         definition exactly - missing or extra virtual sites will cause a
-        mismatch.
+        mismatch. A successful match is returned for each combination of
+        linkages its missing atoms allow; otherwise, a single mismatch is
+        returned.
 
         Parameters
         ----------
@@ -634,11 +638,13 @@ class PdbData:
                 except (ValueError, IndexError):
                     reason = f"Required virtual site {name} appeared too many times"
                     logger.debug("    Match failed: " + reason)
-                    return ResidueMismatch(
-                        residue_definition=residue_definition,
-                        index_to_atomdef={j: None for j in res_atom_idcs},
-                        reason=reason,
-                    )
+                    return [
+                        ResidueMismatch(
+                            residue_definition=residue_definition,
+                            index_to_atomdef={j: None for j in res_atom_idcs},
+                            reason=reason,
+                        ),
+                    ]
                 else:
                     matched_vsite_indices.append(i)
             else:
@@ -646,11 +652,13 @@ class PdbData:
         if len(unmatched_vsites) != 0:
             reason = f"Required virtual sites not found in PDB file: {', '.join(unmatched_vsites)}"
             logger.debug("    Match failed: " + reason)
-            return ResidueMismatch(
-                residue_definition=residue_definition,
-                index_to_atomdef={i: None for i in res_atom_idcs},
-                reason=reason,
-            )
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef={i: None for i in res_atom_idcs},
+                    reason=reason,
+                ),
+            ]
         if len(matched_vsite_indices) != 0:
             logger.info(
                 f"    Match to {residue_definition.description} dropped virtual sites on",
@@ -664,11 +672,13 @@ class PdbData:
         if len(residue_definition.atoms) < len(res_atom_idcs):
             reason = f"Too few atoms in residue definition ({len(residue_definition.atoms)} < {len(res_atom_idcs)})"
             logger.debug("    Match failed: " + reason)
-            return ResidueMismatch(
-                residue_definition=residue_definition,
-                index_to_atomdef={i: None for i in res_atom_idcs},
-                reason=reason,
-            )
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef={i: None for i in res_atom_idcs},
+                    reason=reason,
+                ),
+            ]
 
         # Skip non-(cross)linking definitions with the wrong number of atoms
         if (
@@ -681,11 +691,13 @@ class PdbData:
         ):
             reason = "No links and wrong number of atoms"
             logger.debug("    Match failed: " + reason)
-            return ResidueMismatch(
-                residue_definition=residue_definition,
-                index_to_atomdef={i: None for i in res_atom_idcs},
-                reason=reason,
-            )
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef={i: None for i in res_atom_idcs},
+                    reason=reason,
+                ),
+            ]
 
         # Get the map from the indices to the canonical names
         index_to_atomdef = {
@@ -734,17 +746,13 @@ class PdbData:
             )
 
             logger.debug("    Match failed: " + reason)
-            return ResidueMismatch(
-                residue_definition=residue_definition,
-                index_to_atomdef=index_to_atomdef,
-                reason=reason,
-            )
-
-        match = ResidueMatch(
-            index_to_atomdef=dict(index_to_atomdef),
-            residue_definition=residue_definition,
-            vsite_idcs=tuple(matched_vsite_indices),
-        )
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef=index_to_atomdef,
+                    reason=reason,
+                ),
+            ]
 
         matched_atoms = {atom.name for atom in index_to_atomdef.values()}
 
@@ -752,7 +760,13 @@ class PdbData:
         if len(matched_atoms) != len(res_atom_idcs):
             reason = "Atom definition matched multiple PDB coordinate records"
             logger.debug("    Match failed: " + reason)
-            return match.reject(reason)
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef=index_to_atomdef,
+                    reason=reason,
+                ),
+            ]
 
         # This assert should be guaranteed by the above
         assert set(index_to_atomdef.keys()) == set(res_atom_idcs)
@@ -764,7 +778,13 @@ class PdbData:
         ):
             reason = "Element mismatch"
             logger.debug("    Match failed: " + reason)
-            return match.reject(reason)
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef=index_to_atomdef,
+                    reason=reason,
+                ),
+            ]
 
         # PDB files can not be trusted; ignore charges.
         # # Check that charges match, but tolerate missing columns
@@ -778,14 +798,10 @@ class PdbData:
         missing_atoms = [
             atom for atom in residue_definition.atoms if atom.name not in matched_atoms
         ]
-
-        # Match only if all the leaving atoms associated with each linking atom
-        # is either entirely present or entirely absent
-        missing_atom_names = {atom.name for atom in missing_atoms}
         if any(not atom.leaving for atom in missing_atoms):
             reason = "Expected atoms are missing: "
             reason += ", ".join(
-                {atom.name for atom in missing_atoms if not atom.leaving},
+                sorted({atom.name for atom in missing_atoms if not atom.leaving}),
             )
             unmatched_indices = [
                 i for i in res_atom_idcs_without_vsites if i not in index_to_atomdef
@@ -796,17 +812,26 @@ class PdbData:
             else:
                 reason += " (all present atoms were matched)"
             logger.debug("    Match failed: " + reason)
-            return match.reject(reason)
-        elif residue_definition._missing_atoms_are_valid_leaving_atoms(
-            missing_atom_names,
-        ):
-            logger.debug("    Match succeeded!")
-            self.set_linkages_from_conects(match)
-            return match
-        else:
-            reason = "Expected atoms are missing:"
-            logger.debug("    Match failed: " + reason)
-            return match.reject(reason)
+            return [
+                ResidueMismatch(
+                    residue_definition=residue_definition,
+                    index_to_atomdef=index_to_atomdef,
+                    reason=reason,
+                ),
+            ]
+
+        matches = ResidueMatch.create_split(
+            residue_definition,
+            dict(index_to_atomdef),
+            tuple(matched_vsite_indices),
+        )
+        for match in matches:
+            if isinstance(match, ResidueMatch):
+                logger.debug(f"    Match succeeded with {match.linkages}")
+                self.set_linkages_from_conects(match)
+            else:
+                logger.debug(f"    Match failed: {match.reason}")
+        return matches
 
     def set_linkages_from_conects(self, match: ResidueMatch) -> None:
         posterior_bond = match.residue_definition.linking_bond
@@ -843,9 +868,7 @@ class PdbData:
                 line = self.line_no[i]
                 logger.info(
                     "    Multiple possible prior linking bond partners"
-                    + f" found in CONECT records for residue {res} ({line});"
-                    + " ignoring all and proceeding with standard linkage"
-                    + "analysis",
+                    + f" found in CONECT records for residue {res} ({line})",
                 )
                 continue
             elif len(conect_partners) != 1:
@@ -895,11 +918,12 @@ class PdbData:
             )
 
             matches = [
-                self.subset_matches_residue(
+                match
+                for residue_definition in residue_library.get(res_name, [])
+                for match in self.subset_matches_residue(
                     res_atom_idcs,
                     residue_definition,
                 )
-                for residue_definition in residue_library.get(res_name, [])
             ]
             if len(matches) > 0:
                 yield matches
@@ -971,7 +995,7 @@ class PdbData:
         # in conects, node data is the pdb index, edge data is the sorted
         # pdb indices of the two atoms in the CONECT record
         # bonds to other residues are ignored - we'll deal with them later
-        conects = Graph[int, tuple[int, int]]()
+        conects: PdbGraph = Graph()
         conects.add_nodes_from(res_atom_idcs)
         external_conects: list[tuple[int, int]] = []
         for pdb_idx in res_atom_idcs:
@@ -983,6 +1007,7 @@ class PdbData:
                     pdb_idx,
                     j,
                     sort_tuple((pdb_idx, j)),
+                    tolerate_existing=True,
                 )
 
         for match in this_matches:
@@ -1015,7 +1040,7 @@ class PdbData:
 
             logger.debug("    Compiling bonds graph")
             # Build up a graph of the internal bonds we expect from the residue definition
-            bonds = Graph[AtomDefinition, BondDefinition]()
+            bonds = Graph[AtomDefinition, BondDefinition, None]()
             bonds.add_nodes_from(resdef.atoms)
             bonds.add_edges_from(
                 (resdef.name_to_atom[bond.atom1], resdef.name_to_atom[bond.atom2], bond)
@@ -1075,23 +1100,6 @@ class PdbData:
                 }
                 logger.debug(f"      {missing_atoms=}")
 
-                if (
-                    # Missing atoms must exactly define linking bonds
-                    not resdef._missing_atoms_are_valid_leaving_atoms(
-                        {atom.name for atom in missing_atoms},
-                    )
-                ):
-                    logger.debug(
-                        "        REJECTED: Missing atoms are not a valid set of leaving atoms",
-                    )
-                    continue
-
-                match = ResidueConectMatch(
-                    residue_definition=resdef,
-                    index_to_atomdef=mapping,
-                    vsite_idcs=(),
-                )
-
                 # Check that the CONECTs between this residue and another are
                 # compatible with this mapping
                 prior_conects: list[tuple[int, int]] = []
@@ -1134,37 +1142,113 @@ class PdbData:
                 logger.debug(f"      {prior_conects=}")
                 logger.debug(f"      {crosslink_conects=}")
 
-                if (  # nofmt
-                    # If there are conect records between this residue and another, match must agree
+                # Every CONECT to another residue must be explained by exactly
+                # one bond
+                if (
                     len(unknown_conects) > 0
                     or len(posterior_conects) > 1
                     or len(prior_conects) > 1
                     or len(crosslink_conects) > 1
-                    or (bool(crosslink_conects) and not match.expects_crosslink)
-                    or (bool(posterior_conects) and not match.expects_posterior_bond)
-                    or (bool(prior_conects) and not match.expects_prior_bond)
                 ):
                     logger.debug(
-                        "        REJECTED: Interresidue CONECT records not compatible with missing leaving atoms",
+                        "        REJECTED: Interresidue CONECT records are not explained by any bond",
                     )
                     continue
 
-                if bool(crosslink_conects):
-                    match.set_crosslink(*unwrap(crosslink_conects))
-                if bool(posterior_conects):
-                    match.set_posterior_bond(*unwrap(posterior_conects))
-                if bool(prior_conects):
-                    match.set_prior_bond(*unwrap(prior_conects))
-                # Yield multiple residue matches for multiple mappings and let
-                # the remaining filters sort it out; if we end up with multiple
-                # matches at the end of filtering, then we couldn't
-                # unambiguously rescue this match
-                logger.debug("        ACCEPTED")
-                rescued = True
-                yield match
+                variants = ResidueConectMatch.create_split(resdef, mapping)
+                matches = [
+                    variant
+                    for variant in variants
+                    if isinstance(variant, ResidueConectMatch)
+                ]
+                if not matches:
+                    mismatch = unwrap(
+                        variant
+                        for variant in variants
+                        if isinstance(variant, ResidueMismatch)
+                    )
+                    logger.debug(f"        REJECTED: {mismatch.reason}")
+                    continue
+
+                for variant in matches:
+                    # A CONECT to another residue requires the variant to form that
+                    # bond; an expected bond without a CONECT is inferred later
+                    if (
+                        (crosslink_conects and not variant.expects_crosslink)
+                        or (posterior_conects and not variant.expects_posterior_bond)
+                        or (prior_conects and not variant.expects_prior_bond)
+                    ):
+                        logger.debug(
+                            f"        REJECTED {variant.linkages}: Interresidue CONECT records not compatible with missing leaving atoms",
+                        )
+                        continue
+
+                    if bool(crosslink_conects):
+                        variant.set_crosslink(*unwrap(crosslink_conects))
+                    if bool(posterior_conects):
+                        variant.set_posterior_bond(*unwrap(posterior_conects))
+                    if bool(prior_conects):
+                        variant.set_prior_bond(*unwrap(prior_conects))
+                    # Yield multiple residue matches for multiple mappings and let
+                    # the remaining filters sort it out; if we end up with multiple
+                    # matches at the end of filtering, then we couldn't
+                    # unambiguously rescue this match
+                    logger.debug(f"        ACCEPTED {variant.linkages}")
+                    rescued = True
+                    yield variant
 
             if not rescued:
                 logger.debug("    REJECTED: no mappings matched")
+
+    def _conect_bond_to_undefined_residue(
+        self,
+        match: ResidueMatch,
+        linking_atom_name: str,
+        all_matches: Sequence[Sequence[PossibleResidueMatch]],
+    ) -> tuple[int, int] | None:
+        """
+        Find a polymer bond to a residue without definitions from CONECT records.
+
+        Residues with no definitions cannot advertise which polymer bonds they
+        support, so a neighbouring residue's polymer bond to such a residue is
+        taken from the CONECT records instead. The partner residue is
+        identified from the CONECT record itself, not from its position in the
+        file, so that ring closures (eg, a cyclic peptide closed by a linker
+        listed at the end of the chain) are found too. TER records are ignored:
+        they mean "don't infer a polymer bond here", which does not apply to a
+        bond given explicitly in a CONECT record.
+
+        Parameters
+        ----------
+        match
+            The match that expects a polymer bond
+        linking_atom_name
+            The canonical name of the atom in ``match`` that forms the bond
+        all_matches
+            All possible matches for each residue
+
+        Returns
+        -------
+        (linking_idx, partner_idx) | None
+            The PDB indices of the linking atom in ``match`` and its bonded
+            partner in the residue without definitions, or ``None`` if there is
+            not exactly one such partner
+        """
+        assert self.res_idx is not None
+        linking_idx = match.canonical_atom_name_to_index.get(linking_atom_name)
+        if linking_idx is None:
+            return None
+
+        partner_idx = unwrap_or_none(
+            j
+            for j in self.conects[linking_idx]
+            if len(all_matches[self.res_idx[j]]) > 0
+            and all(
+                isinstance(partner_match, NoResidueDefinitions)
+                for partner_match in all_matches[self.res_idx[j]]
+            )
+        )
+        return None if partner_idx is None else (linking_idx, partner_idx)
 
     def identify_polymer_linkages(
         self,
@@ -1297,6 +1381,22 @@ class PdbData:
                 elif (
                     match.residue_definition.linking_bond
                     not in neighbour_supported_prior_bonds
+                    or prev_residue_terminated
+                ) and (
+                    conect_bond := self._conect_bond_to_undefined_residue(
+                        match,
+                        match.residue_definition._prior_bond_linking_atom,
+                        all_matches,
+                    )
+                ) is not None:
+                    logger.debug(
+                        "    Bond to previous residue set from CONECT record to residue without definitions",
+                    )
+                    linking_idx, partner_idx = conect_bond
+                    match.set_prior_bond(partner_idx, linking_idx)
+                elif (
+                    match.residue_definition.linking_bond
+                    not in neighbour_supported_prior_bonds
                 ):
                     reason = "Bond to previous residue expected but not supported by neighbor"
                     logger.debug(f"    Match failed: {reason}")
@@ -1363,6 +1463,21 @@ class PdbData:
                     logger.debug(
                         "    Valid bond to next residue already set from CONECT records",
                     )
+                elif (
+                    match.residue_definition.linking_bond
+                    not in neighbour_supported_posterior_bonds
+                    or this_residue_terminated
+                ) and (
+                    conect_bond := self._conect_bond_to_undefined_residue(
+                        match,
+                        match.residue_definition._posterior_bond_linking_atom,
+                        all_matches,
+                    )
+                ) is not None:
+                    logger.debug(
+                        "    Bond to next residue set from CONECT record to residue without definitions",
+                    )
+                    match.set_posterior_bond(*conect_bond)
                 elif (
                     match.residue_definition.linking_bond
                     not in neighbour_supported_posterior_bonds
@@ -1541,7 +1656,7 @@ class PdbData:
             )
             res_atom_idcs = this_matches[0].res_atom_idcs
             for residue_definition in additional_definitions:
-                yield self.subset_matches_residue(
+                yield from self.subset_matches_residue(
                     res_atom_idcs,
                     residue_definition,
                 )

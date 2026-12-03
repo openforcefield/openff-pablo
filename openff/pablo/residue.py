@@ -45,11 +45,13 @@ _residue_definition_skip_validation = False
 
 
 @contextmanager
-def _skip_residue_definition_validation():  # type: ignore[deadcode]
+def _skip_residue_definition_validation():
     global _residue_definition_skip_validation
     _residue_definition_skip_validation = True
-    yield
-    _residue_definition_skip_validation = False
+    try:
+        yield
+    finally:
+        _residue_definition_skip_validation = False
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,41 @@ class BondDefinition:
             aromatic=(self.aromatic if isinstance(aromatic, __UNSET__) else aromatic),
             stereo=self.stereo if isinstance(stereo, __UNSET__) else stereo,
         )
+
+
+@dataclass(frozen=True)
+class _Linkages:
+    """
+    A combination of external bonds formed by a residue.
+
+    See :py:attr:`ResidueDefinition._linkage_combinations`.
+    """
+
+    prior: bool
+    """Whether the residue bonds to the previous residue in its polymer"""
+    posterior: bool
+    """Whether the residue bonds to the next residue in its polymer"""
+    crosslink: bool
+    """Whether the residue forms its crosslink"""
+    leavers: frozenset[str]
+    """Canonical names of the leaving atoms absent under this combination"""
+
+    def report(self) -> str:
+        """
+        Three characters showing the prior bond, crosslink and posterior bond.
+
+        Each is ``"←"``, ``"×"`` and ``"→"`` respectively if the bond is formed
+        and ``"·"`` if not.
+        """
+        return (
+            ("←" if self.prior else "·")
+            + ("×" if self.crosslink else "·")
+            + ("→" if self.posterior else "·")
+        )
+
+
+type ResidueGraph = Graph[AtomDefinition, BondDefinition, _Linkages]
+"""A residue definition's atoms and bonds under one combination of linkages"""
 
 
 @dataclass(frozen=True)
@@ -426,10 +463,26 @@ class ResidueDefinition:
             if len(bonded_atoms) > 1:
                 raise ResidueValidationError(
                     f"{self.residue_name} ({self.description}): Linking atom"
-                    + f"{linking_atom} must be bonded to no more than 1 leaving atom",
+                    + f" {linking_atom} must be bonded to no more than 1 leaving atom",
                 )
             elif len(bonded_atoms) == 0:
                 continue
+
+            # Removing any leaving fragment must not break any bond other than
+            # the one to the linking atom
+            dangling_bonds = sorted(
+                (leaving_atom, core_atom)
+                for leaving_atom in self._leaving_fragment_of(linking_atom)
+                for core_atom in self.atoms_bonded_to(leaving_atom)
+                if core_atom != linking_atom
+                and not self.name_to_atom[core_atom].leaving
+            )
+            if dangling_bonds:
+                raise ResidueValidationError(
+                    f"{self.residue_name} ({self.description}): Leaving fragment"
+                    + f" of linking atom {linking_atom} is bonded to non-leaving"
+                    + f" atoms other than the linking atom: {dangling_bonds}",
+                )
 
             bonded_atom = unwrap(bonded_atoms)
             replaced_bond_order = unwrap(
@@ -479,7 +532,7 @@ class ResidueDefinition:
         else:
             crosslink = None
 
-        molecule_linking_bond = molecule.properties.get("crosslink")
+        molecule_linking_bond = molecule.properties.get("linking_bond")
         if isinstance(molecule_linking_bond, BondDefinition):
             linking_bond = molecule_linking_bond
         else:
@@ -492,15 +545,34 @@ class ResidueDefinition:
             else:
                 description = ""
 
+        # Atoms are named by index, except those named in the linking bond or
+        # crosslink, which must keep their names so those bonds can find them
+        linking_atom_names: set[str] = set()
+        if linking_bond is not None:
+            linking_atom_names.update([linking_bond.atom1, linking_bond.atom2])
+        if crosslink is not None:
+            linking_atom_names.add(crosslink.atom1)
+
+        extra_index = molecule.n_atoms
+        used_linking_atom_names: set[str] = set()
         atoms: list[AtomDefinition] = []
-        for atom in molecule.atoms:
-            if (  # nofmt
-                linking_bond is not None
-                and atom.name in {linking_bond.atom1, linking_bond.atom2}
-            ):
+        for index, atom in enumerate(molecule.atoms):
+            # Anonymise the non-linking names. If the index would clash,
+            # choose a non-clashing name from past the end of the molecule. If
+            # there is a duplicate linking atom name, raise.
+            if atom.name in used_linking_atom_names:
+                raise ResidueValidationError(
+                    f"Multiple atoms with linking atom name {atom.name!r}: must be unique",
+                )
+            elif atom.name in linking_atom_names:
                 name = atom.name
+                used_linking_atom_names.add(name)
             else:
-                name = str(atom.molecule_atom_index)
+                while str(index) in linking_atom_names:
+                    index = extra_index
+                    extra_index += 1
+                name = str(index)
+
             atoms.append(
                 AtomDefinition(
                     name=name,
@@ -512,12 +584,13 @@ class ResidueDefinition:
                     aromatic=atom.is_aromatic,
                 ),
             )
+
         bonds: list[BondDefinition] = []
         for bond in molecule.bonds:
             bonds.append(
                 BondDefinition(
-                    atom1=str(bond.atom1.molecule_atom_index),
-                    atom2=str(bond.atom2.molecule_atom_index),
+                    atom1=atoms[bond.atom1.molecule_atom_index].name,
+                    atom2=atoms[bond.atom2.molecule_atom_index].name,
                     order=bond.bond_order,
                     aromatic=bond.is_aromatic,
                     stereo=bond.stereochemistry,
@@ -595,7 +668,7 @@ class ResidueDefinition:
                 crosslink = molecule_crosslink
 
         if linking_bond is None:
-            molecule_linking_bond = molecule.properties.get("crosslink")
+            molecule_linking_bond = molecule.properties.get("linking_bond")
             if isinstance(molecule_linking_bond, BondDefinition):
                 linking_bond = molecule_linking_bond
 
@@ -999,33 +1072,54 @@ class ResidueDefinition:
             if bond.atom2 == atom_name:
                 yield bond.flipped()
 
-    def _leaving_fragment_of(self, linking_atom: str) -> Iterator[str]:
-        atoms_to_check = list(self.atoms_bonded_to(linking_atom))
-        checked_atoms: set[str] = set()
+    def _connected_leaving_atoms(
+        self,
+        seeds: Iterable[str],
+        excluded: Iterable[str] = (),
+    ) -> set[str]:
+        """
+        Leaving atoms reachable from ``seeds`` via bonds between leaving atoms.
+
+        Seeds that are not leaving atoms are ignored, and atoms in ``excluded``
+        are never returned or expanded past.
+        """
+        atoms_to_check = list(seeds)
+        checked_atoms: set[str] = set(excluded)
+        leaving_atoms: set[str] = set()
         while atoms_to_check:
             atom_name = atoms_to_check.pop()
-            if self.name_to_atom[atom_name].leaving:
-                yield atom_name
-                atoms_to_check.extend(
-                    filter(
-                        lambda x: x not in checked_atoms,
-                        self.atoms_bonded_to(atom_name),
-                    ),
-                )
+            if atom_name in checked_atoms:
+                continue
             checked_atoms.add(atom_name)
-        if (
-            linking_atom in self.canonical_name_to_atom
-            and self.canonical_name_to_atom[linking_atom].leaving
-            and linking_atom not in checked_atoms
-        ):
-            yield linking_atom
+            if self.name_to_atom[atom_name].leaving:
+                leaving_atoms.add(atom_name)
+                atoms_to_check.extend(self.atoms_bonded_to(atom_name))
+        return leaving_atoms
+
+    def _leaving_fragment_of(self, linking_atom: str) -> set[str]:
+        """
+        The leaving atoms removed when ``linking_atom`` forms an external bond.
+
+        The linking atom is never part of its own leaving fragment, even if it
+        is itself a leaving atom for some other bond.
+        """
+        return self._connected_leaving_atoms(
+            self.atoms_bonded_to(linking_atom),
+            excluded={linking_atom},
+        )
+
+    def _leaving_fragment_with(self, leaving_atom: str) -> set[str]:
+        """The connected group of leaving atoms that includes ``leaving_atom``."""
+        if not self.name_to_atom[leaving_atom].leaving:
+            raise PabloError(f"{leaving_atom} is not a leaving atom")
+        return self._connected_leaving_atoms([leaving_atom])
 
     @cached_property
     def _posterior_bond_leaving_atoms(self) -> set[str]:
         return (
             set()
             if self.linking_bond is None
-            else set(self._leaving_fragment_of(self._posterior_bond_linking_atom))
+            else self._leaving_fragment_of(self._posterior_bond_linking_atom)
         )
 
     @cached_property
@@ -1033,7 +1127,7 @@ class ResidueDefinition:
         return (
             set()
             if self.linking_bond is None
-            else set(self._leaving_fragment_of(self._prior_bond_linking_atom))
+            else self._leaving_fragment_of(self._prior_bond_linking_atom)
         )
 
     @cached_property
@@ -1041,7 +1135,7 @@ class ResidueDefinition:
         return (
             set()
             if self.crosslink is None
-            else set(self._leaving_fragment_of(self.crosslink.atom1))
+            else self._leaving_fragment_of(self.crosslink.atom1)
         )
 
     @property
@@ -1103,6 +1197,69 @@ class ResidueDefinition:
             and self.crosslink.atom1 in self.canonical_name_to_atom
             and len(self._crosslink_leaving_atoms) > 0
         )
+
+    @cached_property
+    def _linkage_combinations(self) -> tuple[_Linkages, ...]:
+        """
+        All valid combinations of external bonds and absent leaving atoms.
+
+        Each absent leaving atom is accounted for exactly once: two bonds never
+        share a leaving atom, and a combination never forms a bond from an atom
+        that it also removes. Groups of leaving atoms that are not associated
+        with any bond, which are only allowed in anonymous residues, may each
+        independently be present or absent.
+        """
+        # (linking atom, leaving fragment) of each bond, or None if it can't form
+        candidate_bonds: list[tuple[str, frozenset[str]] | None] = [
+            (self._prior_bond_linking_atom, frozenset(self._prior_bond_leaving_atoms))
+            if self._can_form_prior_bond
+            else None,
+            (
+                self._posterior_bond_linking_atom,
+                frozenset(self._posterior_bond_leaving_atoms),
+            )
+            if self._can_form_posterior_bond
+            else None,
+            (self._crosslink_linking_atom, frozenset(self._crosslink_leaving_atoms))
+            if self._can_form_crosslink
+            else None,
+        ]
+        unassigned_fragments = sorted(
+            {
+                frozenset(self._leaving_fragment_with(name))
+                for name in self._unassigned_leaving_atoms()
+            },
+            key=sorted,
+        )
+
+        combinations: list[_Linkages] = []
+        for chosen_bonds in itertools.product(
+            *([None] if bond is None else [None, bond] for bond in candidate_bonds),
+        ):
+            # prior_bond, posterior_bond, crosslink = chosen_bonds
+            formed_bonds = [bond for bond in chosen_bonds if bond is not None]
+            bond_leavers = frozenset(flatten(fragment for _, fragment in formed_bonds))
+            if len(bond_leavers) != sum(len(fragment) for _, fragment in formed_bonds):
+                # Fragments overlap, so this is an invalid set of bonds; skip
+                continue
+
+            for n_absent in range(len(unassigned_fragments) + 1):
+                for absent_fragments in itertools.combinations(
+                    unassigned_fragments,
+                    n_absent,
+                ):
+                    leavers = bond_leavers.union(*absent_fragments)
+                    if any(linking_atom in leavers for linking_atom, _ in formed_bonds):
+                        continue
+                    combinations.append(
+                        _Linkages(
+                            prior=chosen_bonds[0] is not None,
+                            posterior=chosen_bonds[1] is not None,
+                            crosslink=chosen_bonds[2] is not None,
+                            leavers=leavers,
+                        ),
+                    )
+        return tuple(combinations)
 
     def _is_isomorphic_to(self, other: Self) -> bool:
         """Atom and bond ordering insensitive equality test"""
@@ -1309,44 +1466,6 @@ class ResidueDefinition:
             ),
         )
 
-    def _missing_atoms_are_valid_leaving_atoms(
-        self,
-        missing_atom_names: Collection[str],
-    ) -> bool:
-        """
-        ``True`` if the missing atom names form a valid set of leaving atoms, ``False`` if not.
-
-        A valid set must all be marked as leaving atoms and must all be
-        assignable to a linking or crosslinking bond.
-        """
-        missing_atom_names = set(missing_atom_names)
-        return (
-            (
-                missing_atom_names.issuperset(
-                    self._prior_bond_leaving_atoms,
-                )
-                or missing_atom_names.isdisjoint(
-                    self._prior_bond_leaving_atoms,
-                )
-            )
-            and (
-                missing_atom_names.issuperset(
-                    self._posterior_bond_leaving_atoms,
-                )
-                or missing_atom_names.isdisjoint(
-                    self._posterior_bond_leaving_atoms,
-                )
-            )
-            and (
-                missing_atom_names.issuperset(
-                    self._crosslink_leaving_atoms,
-                )
-                or missing_atom_names.isdisjoint(
-                    self._crosslink_leaving_atoms,
-                )
-            )
-        )
-
     def _possible_prior_bond_names_gen(self) -> Iterator[tuple[str, str]]:
         if (
             self.linking_bond is None
@@ -1398,185 +1517,101 @@ class ResidueDefinition:
         )
         return all_leaving_atoms.difference(assigned_leaving_atoms)
 
-    def _unassigned_leaving_atom_fragments(self) -> Iterator[tuple[str, ...]]:
-        yield from {
-            tuple(sorted(set(self._leaving_fragment_of(name))))
-            for name in self._unassigned_leaving_atoms()
-        }
-
-    def _leaving_atom_fragments(self) -> Iterator[tuple[str, ...]]:
-        yield from {
-            tuple(sorted(set(self._leaving_fragment_of(atom.name))))
-            for atom in self.atoms
-            if atom.leaving
-        }
-
-    def _to_core_graph(self) -> Graph[AtomDefinition, BondDefinition]:
-        graph: Graph[AtomDefinition, BondDefinition] = Graph(
-            node_count_hint=self.n_core_atoms,
-            edge_count_hint=len(self.bonds),
-        )
-        graph.add_nodes_from(atom for atom in self.atoms if not atom.leaving)
-        for bond in self.bonds:
-            atom1 = self.canonical_name_to_atom[bond.atom1]
-            atom2 = self.canonical_name_to_atom[bond.atom2]
-            if not (atom1.leaving or atom2.leaving):
-                graph.add_edge(atom1, atom2, bond)
-        return graph
-
-    def _to_graphs(self) -> Iterable[Graph[AtomDefinition, BondDefinition]]:
+    def _to_graphs(self) -> Iterator["ResidueGraph"]:
         """
         Construct graphs of all possible arrangements of matching atoms.
 
-        Yields one graph per combination of crosslink, posterior bond, and prior
-        bond, and combination of unassigned leaving atoms. Atoms in the final
-        graphs that are not a part of the substructure, ie. non-physical
-        "leaving" atoms, are represented with element symbol
-        ``""``.
-
+        Yields one graph per element of :py:attr:`_linkage_combinations`, which is
+        stored as the graph's ``attrs``. Atoms in the graphs that are not a part
+        of the substructure, ie. non-physical "leaving" atoms, are represented
+        with element symbol ``""``.
         """
-        for crosslink in {self.crosslink is not None, False}:
-            for posterior_bond in {self.linking_bond is not None, False}:
-                for prior_bond in {self.linking_bond is not None, False}:
-                    leaving_atom_fragments = [
-                        *self._unassigned_leaving_atom_fragments(),
-                    ]
-                    for leaving_atoms in flatten(
-                        map(
-                            lambda x: tuple(flatten(x)),
-                            itertools.combinations(leaving_atom_fragments, i),
-                        )
-                        for i in range(len(leaving_atom_fragments) + 1)
-                    ):
-                        logger.debug(
-                            f"  Generating graph for {self.description}:"
-                            + f" {crosslink=} {posterior_bond=} {prior_bond=} {leaving_atoms=}",
-                        )
-                        yield self._to_graph(
-                            crosslinked=crosslink,
-                            posterior_bonded=posterior_bond,
-                            prior_bonded=prior_bond,
-                            left_atoms=leaving_atoms,
-                        )
+        for linkages in self._linkage_combinations:
+            logger.debug(f"  Generating graph for {self.description}: {linkages}")
+            yield self._to_graph(linkages)
 
-    def _to_graph(
-        self,
-        crosslinked: bool = False,
-        prior_bonded: bool = False,
-        posterior_bonded: bool = False,
-        left_atoms: Sequence[str] = (),
-    ) -> Graph[AtomDefinition, BondDefinition]:
-        graph = self._to_core_graph()
-        restore_leaving_atoms: set[str] = (  # nofmt
-            self._unassigned_leaving_atoms() - set(left_atoms)
+    def _to_graph(self, linkages: _Linkages) -> "ResidueGraph":
+        graph: ResidueGraph = Graph(
+            attrs=linkages,
+            node_count_hint=len(self.atoms),
+            edge_count_hint=len(self.bonds),
         )
 
-        # Add the non-matching (left) leaving atoms that bond to core atoms
-        # along with their corresponding bonds
-        for name in left_atoms:
-            atom = self.name_to_atom[name]
-            assert atom.leaving
-            linking_bonds = [
+        # Add all non-leaving atoms and the leaving atoms that are present for
+        # these linkages, as well as the appropriate bonds
+        nodes = {
+            atom.name: atom.replace(leaving=False) if atom.leaving else atom
+            for atom in self.atoms
+            if atom.name not in linkages.leavers
+        }
+        graph.add_nodes_from(nodes.values())
+        graph.add_edges_from(
+            (nodes[bond.atom1], nodes[bond.atom2], bond)
+            for bond in self.bonds
+            if bond.atom1 in nodes and bond.atom2 in nodes
+        )
+
+        # (linking atom, bond, name of the wildcard atom for the other residue's atom)
+        external_bonds: list[tuple[str, BondDefinition, str]] = []
+        # Need bond_leavers to identify unassigned leaving atoms for additional_definitions
+        bond_leavers: set[str] = set()
+        if linkages.prior:
+            assert self.linking_bond is not None
+            external_bonds.append(
+                (
+                    self._prior_bond_linking_atom,
+                    self.linking_bond,
+                    self._prior_bond_partner_atom + "_PRIOR",
+                ),
+            )
+            bond_leavers.update(self._prior_bond_leaving_atoms)
+        if linkages.posterior:
+            assert self.linking_bond is not None
+            external_bonds.append(
+                (
+                    self._posterior_bond_linking_atom,
+                    self.linking_bond,
+                    self._posterior_bond_partner_atom + "_POSTERIOR",
+                ),
+            )
+            bond_leavers.update(self._posterior_bond_leaving_atoms)
+        if linkages.crosslink:
+            assert self.crosslink is not None
+            external_bonds.append(
+                (
+                    self._crosslink_linking_atom,
+                    self.crosslink,
+                    self._crosslink_partner_atom + "_CROSSLINK",
+                ),
+            )
+            bond_leavers.update(self._crosslink_leaving_atoms)
+
+        # A leaving atom that is absent but not removed by any bond is replaced
+        # by a wildcard that may match any atom, bonded to the same core atoms
+        for name in sorted(linkages.leavers - bond_leavers):
+            bonds_to_core = [
                 bond
                 for bond in self.bonds_to(name)
                 if not self.name_to_atom[bond.atom2].leaving
             ]
-            if len(linking_bonds) == 0:
+            if len(bonds_to_core) == 0:
                 continue
-            link_target = AtomDefinition.with_defaults(name, "", leaving=True)
-            graph.add_node(link_target)
+            wildcard_atom = AtomDefinition.with_defaults(name, "", leaving=True)
+            graph.add_node(wildcard_atom)
             graph.add_edges_from(
-                (
-                    link_target,
-                    self.name_to_atom[bond.atom2],
-                    bond,
-                )
-                for bond in linking_bonds
+                (wildcard_atom, nodes[bond.atom2], bond) for bond in bonds_to_core
             )
 
-        crosslink = self.crosslink if crosslinked else None
-        prior_bond = self.linking_bond if prior_bonded else None
-        posterior_bond = self.linking_bond if posterior_bonded else None
-
-        if crosslink is not None:
-            crosslink_target = AtomDefinition.with_defaults(
-                crosslink.atom2 + "_CROSSLINK",
-                "",
-                leaving=True,
-            )
-            assert crosslink_target.name not in {node.name for node in graph.nodes}
-            graph.add_node(crosslink_target)
+        # Add the wildcard atoms (and their bonds) for the linkages
+        for linking_atom, bond, partner_name in external_bonds:
+            partner = AtomDefinition.with_defaults(partner_name, "", leaving=True)
+            assert partner.name not in {node.name for node in graph.nodes}
+            graph.add_node(partner)
             graph.add_edge(
-                self.canonical_name_to_atom[crosslink.atom1],
-                crosslink_target,
-                crosslink,
+                nodes[linking_atom],
+                partner,
+                bond.replace(atom1=linking_atom, atom2=partner_name),
             )
-        else:
-            restore_leaving_atoms.update(self._crosslink_leaving_atoms)
-
-        if posterior_bond is not None:
-            posterior_target = AtomDefinition.with_defaults(
-                posterior_bond.atom2 + "_POSTERIOR",
-                "",
-                leaving=True,
-            )
-            assert posterior_target.name not in {node.name for node in graph.nodes}
-            graph.add_node(posterior_target)
-            graph.add_edge(
-                self.canonical_name_to_atom[posterior_bond.atom1],
-                posterior_target,
-                posterior_bond,
-            )
-        else:
-            restore_leaving_atoms.update(self._posterior_bond_leaving_atoms)
-
-        if prior_bond is not None:
-            prior_target = AtomDefinition.with_defaults(
-                prior_bond.atom1 + "_PRIOR",
-                "",
-                leaving=True,
-            )
-            assert prior_target.name not in {node.name for node in graph.nodes}
-            graph.add_node(prior_target)
-            graph.add_edge(
-                self.canonical_name_to_atom[prior_bond.atom2],
-                prior_target,
-                prior_bond,
-            )
-        else:
-            restore_leaving_atoms.update(self._prior_bond_leaving_atoms)
-
-        added_nodes = {atom.name: atom for atom in graph.nodes}
-        for leaving_name in restore_leaving_atoms:
-            try:
-                bond = unwrap(
-                    bond
-                    for bond in self.bonds
-                    if (bond.atom1 in added_nodes and bond.atom2 == leaving_name)
-                    or (bond.atom2 in added_nodes and bond.atom1 == leaving_name)
-                )
-            except ValueError:
-                continue
-
-            leaving_atom = self.canonical_name_to_atom[leaving_name].replace(
-                leaving=False,
-            )
-            graph.add_node(leaving_atom)
-            assert leaving_name not in added_nodes
-            added_nodes[leaving_name] = leaving_atom
-
-            if bond.atom1 == leaving_name:
-                graph.add_edge(
-                    leaving_atom,
-                    added_nodes[bond.atom2],
-                    bond,
-                )
-            else:
-                graph.add_edge(
-                    added_nodes[bond.atom1],
-                    leaving_atom,
-                    bond,
-                )
 
         assert graph.is_connected()
         return graph
