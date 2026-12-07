@@ -3,7 +3,7 @@ import itertools
 import logging
 import warnings
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from io import IOBase, TextIOBase
@@ -1037,7 +1037,7 @@ class PdbData:
                 bonds.get_mappings(
                     conects,
                     node_matcher=lambda b, c: (
-                        self.element[c] == b.symbol
+                        self.element[c].upper() == b.symbol.upper()
                         and (
                             (
                                 self.name[c] in (b.name, *b.synonyms)
@@ -1166,6 +1166,112 @@ class PdbData:
             if not rescued:
                 logger.debug("    REJECTED: no mappings matched")
 
+    def _in_unidentified_residue(
+        self,
+        atom_idx: int,
+        all_matches: Sequence[Sequence[PossibleResidueMatch]],
+    ) -> bool:
+        """Whether the residue containing ``atom_idx`` has no successful matches."""
+        assert self.res_idx is not None
+        residue_matches = all_matches[self.res_idx[atom_idx]]
+        return len(residue_matches) > 0 and not any(
+            residue_match.is_match for residue_match in residue_matches
+        )
+
+    def _link_polymer_bond(
+        self,
+        match: ResidueMatch,
+        *,
+        direction: str,
+        linking_name: str,
+        existing: tuple[int, int] | None,
+        set_bond: Callable[[int, int], None],
+        orient: Callable[[int, int], tuple[int, int]],
+        other_linkage_bond_idcs: Callable[[ResidueMatch], tuple[int, int] | None],
+        neighbour_supported_bonds: dict[BondDefinition, int],
+        terminated: bool,
+        all_matches: Sequence[Sequence[PossibleResidueMatch]],
+    ) -> str | None:
+        """
+        Set the polymer bond ``match`` expects, or return why it can't be formed.
+
+        Parameters
+        ----------
+        match
+            The match that expects the bond
+        direction
+            ``"previous"`` or ``"next"``, for messages
+        linking_name
+            Canonical name of the linking atom in ``match``
+        existing
+            The bond already set on this side of ``match``, if any
+        set_bond
+            Sets the bond on this side of ``match``
+        orient
+            Maps ``(linking_idx, partner_idx)`` to this side's bond order; its
+            own inverse
+        other_linkage_bond_idcs
+            Gets the bond a partner match has set towards this residue
+        neighbour_supported_bonds
+            Map from linking bonds the neighbour supports to the PDB index of
+            the neighbour's linking atom
+        terminated
+            Whether a TER record separates this residue from the neighbour
+        all_matches
+            All possible matches for each residue
+
+        Returns
+        -------
+        str | None
+            The reason the match should be rejected, or ``None`` if the bond
+            was set or was already valid
+        """
+        assert self.res_idx is not None
+
+        if existing is not None:
+            existing_linking, existing_partner = orient(*existing)
+            if existing_linking in self.conects[existing_partner] and (
+                self._in_unidentified_residue(existing_partner, all_matches)
+                or any(
+                    isinstance(partner_match, ResidueMatch)
+                    and other_linkage_bond_idcs(partner_match) == existing
+                    for partner_match in all_matches[self.res_idx[existing_partner]]
+                )
+            ):
+                logger.debug(
+                    f"    Valid bond to {direction} residue already set from CONECT records",
+                )
+                return None
+
+        linking_idx = match.canonical_atom_name_to_index.get(linking_name)
+        if linking_idx is None:
+            return f"Bond to {direction} residue expected but linking atom is missing"
+
+        linking_bond = match.residue_definition.linking_bond
+        if linking_bond in neighbour_supported_bonds and not terminated:
+            partner_idx = neighbour_supported_bonds[linking_bond]
+        else:
+            partner_idx = unwrap_or_none(
+                j
+                for j in self.conects[linking_idx]
+                if self._in_unidentified_residue(j, all_matches)
+            )
+            if partner_idx is not None:
+                logger.debug(
+                    f"    Bond to {direction} residue taken from CONECT record to unidentified residue",
+                )
+
+        if partner_idx is None:
+            if linking_bond not in neighbour_supported_bonds:
+                return f"Bond to {direction} residue expected but not supported by neighbor"
+            return f"Bond to {direction} residue expected but cannot form polymer bond across TER record"
+
+        bond_idcs = orient(linking_idx, partner_idx)
+        if existing is not None and existing != bond_idcs:
+            return f"Multiple inconsistent bonds to {direction} residue identified"
+        set_bond(*bond_idcs)
+        return None
+
     def identify_polymer_linkages(
         self,
         this_res_idx: int,
@@ -1271,135 +1377,45 @@ class PdbData:
                 f"  Attempting link-based match against {match.residue_definition.description}",
             )
             if match.expects_prior_bond:
-                if (
-                    match.prior_bond_idcs is not None
-                    and (
-                        match.prior_bond_idcs[1]
-                        in self.conects[match.prior_bond_idcs[0]]
-                    )
-                    and any(
-                        isinstance(partner_match, NoResidueDefinitions)
-                        or (
-                            isinstance(partner_match, ResidueMatch)
-                            and (
-                                partner_match.posterior_bond_idcs
-                                == match.prior_bond_idcs
-                            )
-                        )
-                        for partner_match in all_matches[
-                            self.res_idx[match.prior_bond_idcs[0]]
-                        ]
-                    )
-                ):
-                    logger.debug(
-                        "    Valid bond to previous residue already set from CONECT records",
-                    )
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_prior_bonds
-                ):
-                    reason = "Bond to previous residue expected but not supported by neighbor"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                elif prev_residue_terminated:
-                    reason = "Bond to previous residue expected but cannot form polymer bond across TER record"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                else:
-                    bond_idcs = (
-                        neighbour_supported_prior_bonds[
-                            match.residue_definition.linking_bond
-                        ],
-                        match.canonical_atom_name_to_index[
-                            match.residue_definition._prior_bond_linking_atom
-                        ],
-                    )
-                    if (
-                        match.prior_bond_idcs is not None
-                        and match.prior_bond_idcs != bond_idcs
-                    ):
-                        reason = (
-                            "Multiple inconsistent bonds to previous residue identified"
-                        )
-                        logger.debug(f"    Match failed: {reason}")
-                        yield match.reject(reason)
-                        continue
-                    match.set_prior_bond(*bond_idcs)
+                reason = self._link_polymer_bond(
+                    match,
+                    direction="previous",
+                    linking_name=match.residue_definition._prior_bond_linking_atom,
+                    existing=match.prior_bond_idcs,
+                    set_bond=match.set_prior_bond,
+                    orient=lambda linking, partner: (partner, linking),
+                    other_linkage_bond_idcs=lambda m: m.posterior_bond_idcs,
+                    neighbour_supported_bonds=neighbour_supported_prior_bonds,
+                    terminated=prev_residue_terminated,
+                    all_matches=all_matches,
+                )
             elif not neighbours_support_molecule_start:
                 reason = (
                     "Bond to previous residue not expected but required by neighbor"
                 )
-                logger.debug(f"    Match failed: {reason}")
-                yield match.reject(reason)
-                continue
+            else:
+                reason = None
 
-            if match.expects_posterior_bond:
-                logger.debug(
-                    f"    {match.posterior_bond_idcs=}",
-                )
-
-                if (
-                    match.posterior_bond_idcs is not None
-                    and (
-                        match.posterior_bond_idcs[1]
-                        in self.conects[match.posterior_bond_idcs[0]]
+            if reason is None:
+                if match.expects_posterior_bond:
+                    reason = self._link_polymer_bond(
+                        match,
+                        direction="next",
+                        linking_name=match.residue_definition._posterior_bond_linking_atom,
+                        existing=match.posterior_bond_idcs,
+                        set_bond=match.set_posterior_bond,
+                        orient=lambda linking, partner: (linking, partner),
+                        other_linkage_bond_idcs=lambda m: m.prior_bond_idcs,
+                        neighbour_supported_bonds=neighbour_supported_posterior_bonds,
+                        terminated=this_residue_terminated,
+                        all_matches=all_matches,
                     )
-                    and any(
-                        isinstance(partner_match, NoResidueDefinitions)
-                        or (
-                            isinstance(partner_match, ResidueMatch)
-                            and (
-                                partner_match.prior_bond_idcs
-                                == match.posterior_bond_idcs
-                            )
-                        )
-                        for partner_match in all_matches[
-                            self.res_idx[match.posterior_bond_idcs[1]]
-                        ]
-                    )
-                ):
-                    logger.debug(
-                        "    Valid bond to next residue already set from CONECT records",
-                    )
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_posterior_bonds
-                ):
+                elif not neighbours_support_molecule_end:
                     reason = (
-                        "Bond to next residue expected but not supported by neighbor"
+                        "Bond to next residue not expected but required by neighbor"
                     )
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                elif this_residue_terminated:
-                    reason = "Bond to next residue expected but cannot form polymer bond across TER record"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                else:
-                    bond_idcs = (
-                        match.canonical_atom_name_to_index[
-                            match.residue_definition._posterior_bond_linking_atom
-                        ],
-                        neighbour_supported_posterior_bonds[
-                            match.residue_definition.linking_bond
-                        ],
-                    )
-                    if (
-                        match.posterior_bond_idcs is not None
-                        and match.posterior_bond_idcs != bond_idcs
-                    ):
-                        reason = (
-                            "Multiple inconsistent bonds to next residue identified"
-                        )
-                        logger.debug(f"    Match failed: {reason}")
-                        yield match.reject(reason)
-                        continue
-                    match.set_posterior_bond(*bond_idcs)
-            elif not neighbours_support_molecule_end:
-                reason = "Bond to next residue not expected but required by neighbor"
+
+            if reason is not None:
                 logger.debug(f"    Match failed: {reason}")
                 yield match.reject(reason)
                 continue

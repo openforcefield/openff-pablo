@@ -402,6 +402,48 @@ def test_subset_matches_residue_tolerates_wrong_case_element():
     assert data.subset_matches_residue([0], resdef)
 
 
+def test_rescue_partial_matches_with_conect_records_tolerates_wrong_case_element():
+    resdef = ResidueDefinition(
+        atoms=(
+            AtomDefinition.with_defaults("H1", "H"),
+            AtomDefinition.with_defaults("CL1", "Cl"),
+        ),
+        bonds=(BondDefinition.with_defaults("H1", "CL1"),),
+        crosslink=None,
+        linking_bond=None,
+        description="",
+        residue_name="HCL",
+        virtual_sites=(),
+    )
+    # Atom names don't match the definition, so only CONECT rescue can match
+    data = PdbData(
+        name=["A", "B"],
+        res_name=["HCL", "HCL"],
+        element=["H", "CL"],
+        charge=[0, 0],
+        terminated=[False, False],
+        conects=[{1}, {0}],
+        res_idx=[0, 0],
+    )
+    mismatch = ResidueMismatch(
+        residue_definition=resdef,
+        index_to_atomdef={0: None, 1: None},
+        reason="Atom names don't match",
+    )
+
+    matches = list(
+        data.rescue_partial_matches_with_conect_records(0, all_matches=[[mismatch]]),
+    )
+
+    assert len(matches) == 2
+    assert matches[0] is mismatch
+    assert isinstance(matches[1], ResidueMatch)
+    assert matches[1].index_to_atomdef == {
+        0: resdef.name_to_atom["H1"],
+        1: resdef.name_to_atom["CL1"],
+    }
+
+
 def test_subset_matches_residue_requires_specified_vsites():
     resdef = ResidueDefinition(
         atoms=(AtomDefinition.with_defaults("H", "H", charge=1),),
@@ -736,6 +778,62 @@ def test_filter_on_polymer_linkages_sets_prior_bond(
     assert filtered_matches[0].prior_bond_idcs == (2, 10)
 
 
+def test_filter_on_polymer_linkages_rejects_prior_bond_inconsistent_with_conect_to_undefined_residue(
+    gly_def_neutral: ResidueDefinition,
+):
+    """A prior bond already set to one residue should not be silently replaced
+    by a CONECT record to a residue without definitions"""
+    n_atoms = len(gly_def_neutral.atoms)
+    undefined_idx = 2 * n_atoms
+    data = PdbData(
+        res_name=["GLY"] * (2 * n_atoms) + ["UNL"],
+        terminated=[False] * (2 * n_atoms + 1),
+        conects=[set() for _ in range(2 * n_atoms + 1)],
+        res_idx=[0] * n_atoms + [1] * n_atoms + [2],
+    )
+    # This residue's N is CONECTed to both the previous residue's C and the
+    # residue without definitions
+    data.conects[2] = {n_atoms}
+    data.conects[n_atoms] = {2, undefined_idx}
+    data.conects[undefined_idx] = {n_atoms}
+
+    neighbour_match = ResidueMatch(
+        residue_definition=gly_def_neutral,
+        index_to_atomdef={i: atom for i, atom in enumerate(gly_def_neutral.atoms)},
+        vsite_idcs=(),
+    )
+    assert not neighbour_match.expects_posterior_bond
+    this_match = ResidueMatch(
+        residue_definition=gly_def_neutral,
+        index_to_atomdef={
+            i + n_atoms: atom
+            for i, atom in enumerate(gly_def_neutral.atoms)
+            if atom.name != "H2"
+        },
+        vsite_idcs=(),
+    )
+    assert this_match.expects_prior_bond
+    this_match.set_prior_bond(2, n_atoms)
+    undefined_match = NoResidueDefinitions(
+        index_to_atomdef={undefined_idx: None},
+        residue_definition="UNL",
+    )
+
+    filtered_matches = list(
+        data.identify_polymer_linkages(
+            1,
+            all_matches=[[neighbour_match], [this_match], [undefined_match]],
+        ),
+    )
+
+    assert len(filtered_matches) == 1
+    assert isinstance(filtered_matches[0], ResidueMismatch)
+    assert (
+        filtered_matches[0].reason
+        == "Multiple inconsistent bonds to previous residue identified"
+    )
+
+
 def test_filter_on_polymer_linkages_rejects_no_prior_bond_without_molecule_start(
     gly_def_neutral: ResidueDefinition,
 ):
@@ -921,6 +1019,64 @@ def test_filter_on_polymer_linkages_sets_posterior_bond(
     assert isinstance(filtered_matches[0], ResidueMatch)
     assert filtered_matches[0].index_to_atomdef == this_match.index_to_atomdef
     assert filtered_matches[0].posterior_bond_idcs == (2, 10)
+
+
+def test_filter_on_polymer_linkages_rejects_posterior_bond_inconsistent_with_conect_to_undefined_residue(
+    gly_def_neutral: ResidueDefinition,
+):
+    """A posterior bond already set to one residue should not be silently
+    replaced by a CONECT record to a residue without definitions"""
+    n_atoms = len(gly_def_neutral.atoms)
+    undefined_idx = 2 * n_atoms
+    data = PdbData(
+        res_name=["GLY"] * (2 * n_atoms) + ["UNL"],
+        terminated=[False] * (2 * n_atoms + 1),
+        conects=[set() for _ in range(2 * n_atoms + 1)],
+        res_idx=[0] * n_atoms + [1] * n_atoms + [2],
+    )
+    # This residue's C is CONECTed to both the next residue's N and the
+    # residue without definitions
+    data.conects[2] = {n_atoms, undefined_idx}
+    data.conects[n_atoms] = {2}
+    data.conects[undefined_idx] = {2}
+
+    this_match = ResidueMatch(
+        residue_definition=gly_def_neutral,
+        index_to_atomdef={
+            i: atom
+            for i, atom in enumerate(gly_def_neutral.atoms)
+            if atom.name not in {"HXT", "OXT"}
+        },
+        vsite_idcs=(),
+    )
+    assert this_match.expects_posterior_bond
+    this_match.set_posterior_bond(2, n_atoms)
+    neighbour_match = ResidueMatch(
+        residue_definition=gly_def_neutral,
+        index_to_atomdef={
+            i + n_atoms: atom for i, atom in enumerate(gly_def_neutral.atoms)
+        },
+        vsite_idcs=(),
+    )
+    assert not neighbour_match.expects_prior_bond
+    undefined_match = NoResidueDefinitions(
+        index_to_atomdef={undefined_idx: None},
+        residue_definition="UNL",
+    )
+
+    filtered_matches = list(
+        data.identify_polymer_linkages(
+            0,
+            all_matches=[[this_match], [neighbour_match], [undefined_match]],
+        ),
+    )
+
+    assert len(filtered_matches) == 1
+    assert isinstance(filtered_matches[0], ResidueMismatch)
+    assert (
+        filtered_matches[0].reason
+        == "Multiple inconsistent bonds to next residue identified"
+    )
 
 
 def test_filter_on_polymer_linkages_rejects_no_posterior_bond_without_molecule_start(
