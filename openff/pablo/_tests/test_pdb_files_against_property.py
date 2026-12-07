@@ -827,10 +827,15 @@ def test_unmatched_residues_give_clear_error(
                 str(path),
                 "could not be identified from the provided residue library:",
                 "  A:CYS#221 (l1-11): No matching residue definitions:",
-                "    ╰─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE ··→ didn't match: found CONECT record that could not be matched with a bond",
+                "                *** didn't match: Missing leaving atoms (HXT, OXT) are not explained by these combinations of bonds to other residues",
                 "",
                 "  A:CYS#222 (l12-23): No matching residue definitions:",
-                "    ╰─ CYSTEINE didn't match: found CONECT record that could not be matched with a bond",
+                "    ╰─ CYSTEINE ←·· didn't match: found CONECT record that could not be matched with a bond",
+                "                *** didn't match: Missing leaving atoms (H2) are not explained by these combinations of bonds to other residues",
+                "",
+                "Key: ← link to previous residue, × crosslink, → link to next residue,"
+                + " · not formed, *** several combinations",
             ],
         )
 
@@ -1291,89 +1296,6 @@ def test_peptide_bonded_to_undefined_residues(
 
 
 class TestMultipleLinkagesOnSameAtom:
-    @pytest.fixture
-    def ytf_carboxy_crosslink_library(self) -> CcdCache:
-        """
-        The standard library plus YTF from PDB 2B0F, crosslinked to cysteine SG.
-
-        YTF's crosslinking atom ``C`` is also the posterior atom of its peptide
-        linking bond, so both bonds share the leaving fragment ``{H11}``.
-        """
-        residue_library = STD_CCD_CACHE
-
-        # Set up crosslink from a cysteine SG to a YTF C
-        carboxy_crosslink = BondDefinition(
-            atom1="SG",
-            atom2="C",
-            order=1,
-            aromatic=False,
-            stereo=None,
-        )
-
-        # Set up cysteine with a YTF carboxy crosslink
-        residue_library = residue_library.with_(
-            resdef.replace(
-                description=f"{resdef.description} CARBOXY CROSSLINK",
-                crosslink=carboxy_crosslink,
-            )
-            for resdef in residue_library["CYS"]
-        )
-
-        # Set up non-canonical residue YTF from HRV3C-LEALFQ (PDB 2B0F)
-        residue_library = residue_library.with_(
-            [
-                ResidueDefinition.from_smiles(
-                    mapped_smiles=(
-                        "[C:1]([C:2]([O:3][C:4](=[O:5])[C:6]([C:7]([C@:8]([C:9]([C:10]"
-                        "([C:11](=[O:12])[N:13]([H:29])[H:30])([H:27])[H:28])([H:25])"
-                        "[H:26])([N:14]([H:31])[H:32])[H:24])([H:22])[H:23])([H:20])"
-                        "[H:21])([H:18])[H:19])([H:15])([H:16])[H:17]"
-                    ),
-                    atom_names={
-                        1: "CJ2",
-                        2: "CJ1",
-                        3: "OX9",
-                        4: "CX7",
-                        5: "OX8",
-                        6: "CX6",
-                        7: "C",
-                        8: "CA",
-                        9: "CB",
-                        10: "CG",
-                        11: "CD",
-                        12: "OE1",
-                        13: "NE2",
-                        14: "N",
-                        15: "H6",
-                        16: "H7",
-                        17: "H8",
-                        18: "H4",
-                        19: "H5",
-                        20: "H3",
-                        21: "H31",
-                        22: "H1",
-                        23: "H11",
-                        24: "HA",
-                        25: "HB2",
-                        26: "HB3",
-                        27: "HG2",
-                        28: "HG3",
-                        29: "HE21",
-                        30: "HE22",
-                        31: "H",
-                        32: "H2",
-                    },
-                    residue_name="YTF",
-                    description="ethyl (4~{S})-4,7-bis(azanyl)-7-oxidanylidene-heptanoate",
-                    linking_bond=PEPTIDE_BOND,
-                    crosslink=carboxy_crosslink.flipped(),
-                    leaving_atoms=[23, 32],
-                ),
-            ],
-        )
-
-        return residue_library
-
     def test_2b0f_crosslink_on_same_atom_as_linking_loads(
         self,
         ytf_carboxy_crosslink_library: CcdCache,
@@ -1427,14 +1349,11 @@ class TestMultipleLinkagesOnSameAtom:
     ):
         # 2B0F model 1 with GLN A 182 O restored and NMA B 8 appended after YTF B 7,
         # so YTF C is CONECTed to both CYS A 146 SG and NMA N. Both bonds consume
-        # the same single leaving atom (H11), so a match that forms both gives a
-        # pentavalent carbon that must be rejected before a topology is produced.
+        # the same single leaving atom (H11), so YTF can form only one of them
+        # and must fail to match rather than produce a pentavalent carbon.
         pdb_path = get_test_data_path("2B0F_ytf_nma.pdb").absolute()
 
-        with pytest.raises(
-            ValueError,
-            match="Explicit valence for atom # 2928 C, 5, is greater than permitted",
-        ):
+        with pytest.raises(PdbResidueMatchError, match="B:YTF#7"):
             topology_from_pdb(pdb_path, residue_library=ytf_carboxy_crosslink_library)
 
     def test_2b0f_crosslink_on_same_atom_as_linking_without_crosslink_forms_linking_bond(
@@ -1465,3 +1384,46 @@ class TestMultipleLinkagesOnSameAtom:
             2283,  # CYS CB
             9009,  # CYS HG
         }
+
+
+def test_conflicting_residue_definitions_give_clear_error():
+    path = get_test_data_path("3cu9_vicinal_disulfide.pdb").absolute()
+    cysteine = unwrap(
+        resdef for resdef in STD_CCD_CACHE["CYS"] if resdef.description == "CYSTEINE"
+    )
+    # Same atoms and bonds to other residues as cysteine, but a different net
+    # charge, so both match every cysteine and disagree on its chemistry
+    alkoxide = cysteine.replace(
+        description="CYSTEINE ALKOXIDE",
+        atoms=(
+            atom.replace(charge=-1) if atom.name == "O" else atom
+            for atom in cysteine.atoms
+        ),
+        bonds=(
+            bond.replace(order=1) if {bond.atom1, bond.atom2} == {"C", "O"} else bond
+            for bond in cysteine.bonds
+        ),
+    )
+
+    with pytest.raises(PdbResidueMatchError) as excinfo:
+        topology_from_pdb(path, residue_library={"CYS": [cysteine, alkoxide]})
+
+    assert str(excinfo.value) == "\n".join(
+        [
+            "some residues could not be identified",
+            "A topology cannot be created without chemical information for every",
+            "atom and bond. The following residues present in PDB file",
+            str(path),
+            "could not be identified from the provided residue library:",
+            "  A:CYS#221 (l1-11): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ·×→",
+            "    ╰─ CYSTEINE ALKOXIDE ·×→",
+            "",
+            "  A:CYS#222 (l12-23): Multiple conflicting residue definition matches:",
+            "    ├─ CYSTEINE          ←×·",
+            "    ╰─ CYSTEINE ALKOXIDE ←×·",
+            "",
+            "Key: ← link to previous residue, × crosslink, → link to next residue,"
+            + " · not formed, *** several combinations",
+        ],
+    )
