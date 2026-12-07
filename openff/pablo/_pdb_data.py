@@ -1166,55 +1166,17 @@ class PdbData:
             if not rescued:
                 logger.debug("    REJECTED: no mappings matched")
 
-    def _conect_bond_to_undefined_residue(
+    def _in_unidentified_residue(
         self,
-        match: ResidueMatch,
-        linking_atom_name: str,
+        atom_idx: int,
         all_matches: Sequence[Sequence[PossibleResidueMatch]],
-    ) -> tuple[int, int] | None:
-        """
-        Find a polymer bond to a residue without definitions from CONECT records.
-
-        Residues with no definitions cannot advertise which polymer bonds they
-        support, so a neighbouring residue's polymer bond to such a residue is
-        taken from the CONECT records instead. The partner residue is
-        identified from the CONECT record itself, not from its position in the
-        file, so that ring closures (eg, a cyclic peptide closed by a linker
-        listed at the end of the chain) are found too. TER records are ignored:
-        they mean "don't infer a polymer bond here", which does not apply to a
-        bond given explicitly in a CONECT record.
-
-        Parameters
-        ----------
-        match
-            The match that expects a polymer bond
-        linking_atom_name
-            The canonical name of the atom in ``match`` that forms the bond
-        all_matches
-            All possible matches for each residue
-
-        Returns
-        -------
-        (linking_idx, partner_idx) | None
-            The PDB indices of the linking atom in ``match`` and its bonded
-            partner in the residue without definitions, or ``None`` if there is
-            not exactly one such partner
-        """
+    ) -> bool:
+        """Whether the residue containing ``atom_idx`` has no successful matches."""
         assert self.res_idx is not None
-        linking_idx = match.canonical_atom_name_to_index.get(linking_atom_name)
-        if linking_idx is None:
-            return None
-
-        partner_idx = unwrap_or_none(
-            j
-            for j in self.conects[linking_idx]
-            if len(all_matches[self.res_idx[j]]) > 0
-            and all(
-                isinstance(partner_match, NoResidueDefinitions)
-                for partner_match in all_matches[self.res_idx[j]]
-            )
+        residue_matches = all_matches[self.res_idx[atom_idx]]
+        return len(residue_matches) > 0 and not any(
+            residue_match.is_match for residue_match in residue_matches
         )
-        return None if partner_idx is None else (linking_idx, partner_idx)
 
     def identify_polymer_linkages(
         self,
@@ -1327,61 +1289,62 @@ class PdbData:
                         match.prior_bond_idcs[1]
                         in self.conects[match.prior_bond_idcs[0]]
                     )
-                    and any(
-                        isinstance(partner_match, NoResidueDefinitions)
-                        or (
+                    and (
+                        self._in_unidentified_residue(
+                            match.prior_bond_idcs[0],
+                            all_matches,
+                        )
+                        or any(
                             isinstance(partner_match, ResidueMatch)
                             and (
                                 partner_match.posterior_bond_idcs
                                 == match.prior_bond_idcs
                             )
+                            for partner_match in all_matches[
+                                self.res_idx[match.prior_bond_idcs[0]]
+                            ]
                         )
-                        for partner_match in all_matches[
-                            self.res_idx[match.prior_bond_idcs[0]]
-                        ]
                     )
                 ):
                     logger.debug(
                         "    Valid bond to previous residue already set from CONECT records",
                     )
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_prior_bonds
-                    or prev_residue_terminated
-                ) and (
-                    conect_bond := self._conect_bond_to_undefined_residue(
-                        match,
-                        match.residue_definition._prior_bond_linking_atom,
-                        all_matches,
-                    )
-                ) is not None:
-                    logger.debug(
-                        "    Bond to previous residue set from CONECT record to residue without definitions",
-                    )
-                    linking_idx, partner_idx = conect_bond
-                    match.set_prior_bond(partner_idx, linking_idx)
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_prior_bonds
-                ):
-                    reason = "Bond to previous residue expected but not supported by neighbor"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                elif prev_residue_terminated:
-                    reason = "Bond to previous residue expected but cannot form polymer bond across TER record"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
                 else:
-                    bond_idcs = (
-                        neighbour_supported_prior_bonds[
-                            match.residue_definition.linking_bond
-                        ],
-                        match.canonical_atom_name_to_index[
-                            match.residue_definition._prior_bond_linking_atom
-                        ],
+                    linking_bond = match.residue_definition.linking_bond
+                    linking_idx = match.canonical_atom_name_to_index.get(
+                        match.residue_definition._prior_bond_linking_atom,
                     )
+                    if linking_idx is None:
+                        reason = "Bond to previous residue expected but linking atom is missing"
+                        logger.debug(f"    Match failed: {reason}")
+                        yield match.reject(reason)
+                        continue
+                    if (
+                        linking_bond in neighbour_supported_prior_bonds
+                        and not prev_residue_terminated
+                    ):
+                        partner_idx = neighbour_supported_prior_bonds[linking_bond]
+                    else:
+                        partner_idx = unwrap_or_none(
+                            j
+                            for j in self.conects[linking_idx]
+                            if self._in_unidentified_residue(j, all_matches)
+                        )
+                        if partner_idx is not None:
+                            logger.debug(
+                                "    Bond to previous residue taken from CONECT record to unidentified residue",
+                            )
+
+                    if partner_idx is None:
+                        if linking_bond not in neighbour_supported_prior_bonds:
+                            reason = "Bond to previous residue expected but not supported by neighbor"
+                        else:
+                            reason = "Bond to previous residue expected but cannot form polymer bond across TER record"
+                        logger.debug(f"    Match failed: {reason}")
+                        yield match.reject(reason)
+                        continue
+
+                    bond_idcs = (partner_idx, linking_idx)
                     if (
                         match.prior_bond_idcs is not None
                         and match.prior_bond_idcs != bond_idcs
@@ -1412,62 +1375,64 @@ class PdbData:
                         match.posterior_bond_idcs[1]
                         in self.conects[match.posterior_bond_idcs[0]]
                     )
-                    and any(
-                        isinstance(partner_match, NoResidueDefinitions)
-                        or (
+                    and (
+                        self._in_unidentified_residue(
+                            match.posterior_bond_idcs[1],
+                            all_matches,
+                        )
+                        or any(
                             isinstance(partner_match, ResidueMatch)
                             and (
                                 partner_match.prior_bond_idcs
                                 == match.posterior_bond_idcs
                             )
+                            for partner_match in all_matches[
+                                self.res_idx[match.posterior_bond_idcs[1]]
+                            ]
                         )
-                        for partner_match in all_matches[
-                            self.res_idx[match.posterior_bond_idcs[1]]
-                        ]
                     )
                 ):
                     logger.debug(
                         "    Valid bond to next residue already set from CONECT records",
                     )
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_posterior_bonds
-                    or this_residue_terminated
-                ) and (
-                    conect_bond := self._conect_bond_to_undefined_residue(
-                        match,
-                        match.residue_definition._posterior_bond_linking_atom,
-                        all_matches,
-                    )
-                ) is not None:
-                    logger.debug(
-                        "    Bond to next residue set from CONECT record to residue without definitions",
-                    )
-                    match.set_posterior_bond(*conect_bond)
-                elif (
-                    match.residue_definition.linking_bond
-                    not in neighbour_supported_posterior_bonds
-                ):
-                    reason = (
-                        "Bond to next residue expected but not supported by neighbor"
-                    )
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
-                elif this_residue_terminated:
-                    reason = "Bond to next residue expected but cannot form polymer bond across TER record"
-                    logger.debug(f"    Match failed: {reason}")
-                    yield match.reject(reason)
-                    continue
                 else:
-                    bond_idcs = (
-                        match.canonical_atom_name_to_index[
-                            match.residue_definition._posterior_bond_linking_atom
-                        ],
-                        neighbour_supported_posterior_bonds[
-                            match.residue_definition.linking_bond
-                        ],
+                    linking_bond = match.residue_definition.linking_bond
+                    linking_idx = match.canonical_atom_name_to_index.get(
+                        match.residue_definition._posterior_bond_linking_atom,
                     )
+                    if linking_idx is None:
+                        reason = (
+                            "Bond to next residue expected but linking atom is missing"
+                        )
+                        logger.debug(f"    Match failed: {reason}")
+                        yield match.reject(reason)
+                        continue
+                    if (
+                        linking_bond in neighbour_supported_posterior_bonds
+                        and not this_residue_terminated
+                    ):
+                        partner_idx = neighbour_supported_posterior_bonds[linking_bond]
+                    else:
+                        partner_idx = unwrap_or_none(
+                            j
+                            for j in self.conects[linking_idx]
+                            if self._in_unidentified_residue(j, all_matches)
+                        )
+                        if partner_idx is not None:
+                            logger.debug(
+                                "    Bond to next residue taken from CONECT record to unidentified residue",
+                            )
+
+                    if partner_idx is None:
+                        if linking_bond not in neighbour_supported_posterior_bonds:
+                            reason = "Bond to next residue expected but not supported by neighbor"
+                        else:
+                            reason = "Bond to next residue expected but cannot form polymer bond across TER record"
+                        logger.debug(f"    Match failed: {reason}")
+                        yield match.reject(reason)
+                        continue
+
+                    bond_idcs = (linking_idx, partner_idx)
                     if (
                         match.posterior_bond_idcs is not None
                         and match.posterior_bond_idcs != bond_idcs
