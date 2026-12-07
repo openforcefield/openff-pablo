@@ -402,6 +402,48 @@ def test_subset_matches_residue_tolerates_wrong_case_element():
     assert data.subset_matches_residue([0], resdef)
 
 
+def test_rescue_partial_matches_with_conect_records_tolerates_wrong_case_element():
+    resdef = ResidueDefinition(
+        atoms=(
+            AtomDefinition.with_defaults("H1", "H"),
+            AtomDefinition.with_defaults("CL1", "Cl"),
+        ),
+        bonds=(BondDefinition.with_defaults("H1", "CL1"),),
+        crosslink=None,
+        linking_bond=None,
+        description="",
+        residue_name="HCL",
+        virtual_sites=(),
+    )
+    # Atom names don't match the definition, so only CONECT rescue can match
+    data = PdbData(
+        name=["A", "B"],
+        res_name=["HCL", "HCL"],
+        element=["H", "CL"],
+        charge=[0, 0],
+        terminated=[False, False],
+        conects=[{1}, {0}],
+        res_idx=[0, 0],
+    )
+    mismatch = ResidueMismatch(
+        residue_definition=resdef,
+        index_to_atomdef={0: None, 1: None},
+        reason="Atom names don't match",
+    )
+
+    matches = list(
+        data.rescue_partial_matches_with_conect_records(0, all_matches=[[mismatch]]),
+    )
+
+    assert len(matches) == 2
+    assert matches[0] is mismatch
+    assert isinstance(matches[1], ResidueMatch)
+    assert matches[1].index_to_atomdef == {
+        0: resdef.name_to_atom["H1"],
+        1: resdef.name_to_atom["CL1"],
+    }
+
+
 def test_subset_matches_residue_requires_specified_vsites():
     resdef = ResidueDefinition(
         atoms=(AtomDefinition.with_defaults("H", "H", charge=1),),

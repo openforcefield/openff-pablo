@@ -1037,7 +1037,7 @@ class PdbData:
                 bonds.get_mappings(
                     conects,
                     node_matcher=lambda b, c: (
-                        self.element[c] == b.symbol
+                        self.element[c].upper() == b.symbol.upper()
                         and (
                             (
                                 self.name[c] in (b.name, *b.synonyms)
