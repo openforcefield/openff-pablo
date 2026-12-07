@@ -3,7 +3,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
-from typing import Literal, Self, no_type_check, overload
+from typing import TYPE_CHECKING, Literal, Self, no_type_check, overload
 from urllib.error import URLError
 from urllib.request import HTTPError, urlopen
 
@@ -24,6 +24,14 @@ __all__ = [
     "CcdCache",
 ]
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from typing_extensions import TypeIs
+
+
+def _is_str_mapping(obj: Iterable[object]) -> "TypeIs[Mapping[str, object]]":
+    """Whether ``obj`` is a mapping with ``str``s as keys."""
+    return isinstance(obj, Mapping) and all(isinstance(key, str) for key in obj)
 
 
 class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
@@ -456,7 +464,7 @@ class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
         Get a copy of this ``CcdCache`` with additional definitions added.
 
         Definitions may be supplied as a mapping from residue names to sequences
-        of residue definitions, or as a sequence of residue definitions. In the
+        of residue definitions, or as an iterable of residue definitions. In the
         latter case, the residue names are taken from the residue definitions
         themselves.
 
@@ -502,7 +510,7 @@ class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
         with_replaced, without
 
         """
-        if not isinstance(definitions, Mapping):
+        if not _is_str_mapping(definitions):
             definitions_map: dict[str, list[ResidueDefinition]] = {}
             for resdef in definitions:
                 if resdef.residue_name is None:
@@ -520,7 +528,7 @@ class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
     def with_replaced(
         self,
         definitions: Mapping[str, Sequence[ResidueDefinition]]
-        | Sequence[ResidueDefinition],
+        | Iterable[ResidueDefinition],
     ) -> Self:
         """
         Get a copy of this ``CcdCache`` with some definitions replaced.
@@ -528,7 +536,7 @@ class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
         Similar to ``with_``, but does not retain existing definitions for the
         specified residue names. All residue names that are keys of a
         ``definitions`` mapping or are residue names in a ``definitions``
-        sequence are removed from the new ``CcdCache`` before adding the
+        iterable are removed from the new ``CcdCache`` before adding the
         new definitions.
 
         Note that patches are not applied to the new definitions.
@@ -538,7 +546,7 @@ class CcdCache(Mapping[str, tuple[ResidueDefinition, ...]]):
         with_, without
 
         """
-        if not isinstance(definitions, Mapping):
+        if not _is_str_mapping(definitions):
             definitions_map: dict[str, list[ResidueDefinition]] = {}
             for resdef in definitions:
                 if resdef.residue_name is None:
