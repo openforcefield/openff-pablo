@@ -2,7 +2,7 @@
 Patches to add essential features to the CCD.
 """
 
-from openff.pablo.chem import DISULFIDE_BOND
+from openff.pablo.chem import DISULFIDE_BOND, PHOSPHODIESTER_BOND
 from openff.pablo.exceptions import PabloError
 
 from .._utils import unwrap
@@ -23,7 +23,7 @@ __all__ = [
     "disambiguate_alt_ids",
     "add_disulfide_crosslink",
     "add_dephosphorylated_5p_terminus",
-    "set_hop3_leaving",
+    "set_nucleotide_hop3_leaving",
     "patch_his_sidechain_zwitterion",
     "delete_doubly_deprotonated_arginine",
     "add_nh2_leaving_atom",
@@ -336,23 +336,29 @@ def add_dephosphorylated_5p_terminus(res: ResidueDefinition) -> list[ResidueDefi
     ]
 
 
-def set_hop3_leaving(res: ResidueDefinition) -> list[ResidueDefinition]:
+def set_nucleotide_hop3_leaving(res: ResidueDefinition) -> list[ResidueDefinition]:
     """
     Mark the HOP3 leaving atom in nucleic acid residues as such.
 
     The OP3 and HOP3 atoms in nucleic acid residues are both absent when the
-    residue forms part of a polymer, but only OP3 is marked as leaving; HOP3
-    becomes a disconnected fragment.
+    residue forms part of a polymer, but only OP3 is marked as leaving; this
+    fails residue validation. This patch detects and applies this fix to
+    residues with phosphodiester bonds and a HOP3 atom bonded only to OP3
     """
-    # TODO: Replace this with disconnected fragment detection in ResidueDefinition._leaving_fragment_of()
-    return [
-        res.replace(
-            atoms=(
-                atom.replace(leaving=True) if atom.name == "HOP3" else atom
-                for atom in res.atoms
+    if (
+        res.linking_bond == PHOSPHODIESTER_BOND
+        and "HOP3" in res.canonical_name_to_atom
+        and sorted(res.atoms_bonded_to("HOP3")) == ["OP3"]
+    ):
+        return [
+            res.replace(
+                atoms=(
+                    atom.replace(leaving=True) if atom.name == "HOP3" else atom
+                    for atom in res.atoms
+                ),
             ),
-        ),
-    ]
+        ]
+    return [res]
 
 
 def patch_his_sidechain_zwitterion(res: ResidueDefinition) -> list[ResidueDefinition]:

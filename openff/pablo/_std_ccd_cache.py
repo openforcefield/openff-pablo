@@ -16,7 +16,7 @@ from .ccd.patches import (
     disambiguate_alt_ids,
     fix_caps,
     patch_his_sidechain_zwitterion,
-    set_hop3_leaving,
+    set_nucleotide_hop3_leaving,
     strip_linkless_leavers,
 )
 
@@ -57,14 +57,7 @@ def _construct_std_ccd_cache(
                 "NH2": add_nh2_leaving_atom,
             },
             {
-                "U": set_hop3_leaving,
-                "G": set_hop3_leaving,
-                "C": set_hop3_leaving,
-                "A": set_hop3_leaving,
-                "DT": set_hop3_leaving,
-                "DG": set_hop3_leaving,
-                "DC": set_hop3_leaving,
-                "DA": set_hop3_leaving,
+                "*": set_nucleotide_hop3_leaving,
             },
             {"*": disambiguate_alt_ids},
             {"*": add_synonyms},

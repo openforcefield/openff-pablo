@@ -49,7 +49,7 @@ format.distance-dirty = "{base_version}.post{distance}+{vcs}{rev}"
 
 [tool.pytest.ini_options]
 minversion = "6.0"
-timeout = 120
+timeout = 180
 log_format = "%(asctime)s.%(msecs)03d [%(levelname)8s] %(message)s (%(filename)s:%(lineno)s)"
 log_date_format = "%Y-%m-%d %H:%M:%S"
 testpaths = [

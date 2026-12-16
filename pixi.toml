@@ -111,3 +111,6 @@ cwd = "examples"
 [feature.lint-tasks.tasks.typecheck]
 cmd = "basedpyright openff"
 cwd = "."
+
+[feature.lint-tasks.tasks]
+format = "ruff format"

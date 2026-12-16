@@ -3,22 +3,24 @@ import logging
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING
 
 from openff.pablo._graph import Graph
 from openff.pablo._utils import flatten, sort_tuple
 
 from ._matching import (
-    ResidueMatch,
+    AdditionalDefMatch,
     SuccessfulMatch,
 )
-from .residue import AtomDefinition, BondDefinition, ResidueDefinition
+from .residue import AtomDefinition, BondDefinition, ResidueDefinition, _Linkages
 
 if TYPE_CHECKING:
     from openff.pablo._pdb_data import PdbData
 
 logger = logging.getLogger(__name__)
+
+type PdbGraph = Graph[int, tuple[int, int], None]
+type ResidueGraph = Graph[AtomDefinition, BondDefinition, _Linkages]
 
 
 def apply_additional_definitions(
@@ -85,14 +87,14 @@ def _get_pdb_graph(
     data: "PdbData",
     matches: Sequence[SuccessfulMatch],
 ) -> tuple[
-    Graph[int, tuple[int, int]],
+    PdbGraph,
     dict[int, AtomDefinition | None],
     dict[tuple[int, int], BondDefinition | None],
 ]:
     """
     Compute a graph of assigned and expected chemical information
     """
-    graph: Graph[int, tuple[int, int]] = Graph(
+    graph: PdbGraph = Graph(
         node_count_hint=len(data.name),
     )
     # Get a set of all the atom record indices - we'll filter out vsites as we go
@@ -130,7 +132,7 @@ def _get_pdb_graph(
                     f"incompatible matches: {(i, j)=}: {bonds[i, j]=} != {bond}"
                 )
             graph.add_nodes_from([i, j], skip_existing=True)
-            graph.add_edge(i, j, (i, j))
+            graph.add_edge(i, j, (i, j), tolerate_existing=True)
             bonds[i, j] = bond
 
     # Add any remaining atoms that were not virtual sites (eg, those not
@@ -151,7 +153,7 @@ def _prettify_mapping(data: "PdbData", new_mapping: "AdditionalDefMatch") -> str
 def _map_resdef_to_graph(
     data: "PdbData",
     resdef: ResidueDefinition,
-    pdb_graph: Graph[int, tuple[int, int]],
+    pdb_graph: PdbGraph,
     atoms: dict[int, AtomDefinition | None],
     bonds: dict[tuple[int, int], BondDefinition | None],
 ) -> "list[AdditionalDefMatch]":
@@ -177,11 +179,13 @@ def _map_resdef_to_graph(
     n_successful_mappings = 0
     for i, resdef_graph in enumerate(resdef_graphs):
         logger.debug(f"  Finding mappings for graph {i}")
+        linkages = resdef_graph.attrs
         for mapping in _get_all_mappings(data, pdb_graph, resdef_graph, atoms, bonds):
             n_successful_mappings += 1
             new_mapping = AdditionalDefMatch.from_mapping(
                 mapping,
                 resdef,
+                linkages,
             )
             # Discard the new mapping if it would assign the same chemistry as
             # an existing mapping
@@ -208,8 +212,8 @@ def _map_resdef_to_graph(
 
 def _get_all_mappings(
     data: "PdbData",
-    pdb_graph: Graph[int, tuple[int, int]],
-    resdef_graph: Graph[AtomDefinition, BondDefinition],
+    pdb_graph: PdbGraph,
+    resdef_graph: ResidueGraph,
     atoms: dict[int, AtomDefinition | None],
     bonds: dict[tuple[int, int], BondDefinition | None],
 ) -> Iterator[Mapping[int, AtomDefinition]]:
@@ -332,74 +336,3 @@ def _has_valid_connectivity(
             return False
 
     return True
-
-
-@dataclass(frozen=True)
-class AdditionalDefMatch(ResidueMatch):
-    @classmethod
-    def from_mapping(
-        cls,
-        atom_mapping: Mapping[int, AtomDefinition],
-        resdef: ResidueDefinition,
-    ) -> Self:
-        """Compute the bond mapping for a particular atom mapping"""
-        n_unique_mapped_names = len(
-            {atomdef.name for atomdef in atom_mapping.values()},
-        )
-        assert n_unique_mapped_names == len(atom_mapping)
-
-        neighbouring_atoms: dict[str, int] = {}
-        matched_atoms: dict[str, int] = {}
-        for i, atom in atom_mapping.items():
-            if atom.symbol == "":
-                neighbouring_atoms[atom.name] = i
-            else:
-                matched_atoms[atom.name] = i
-
-        if (  # nofmt
-            resdef.linking_bond is None
-            or resdef._prior_bond_leaving_atoms.issubset(matched_atoms)
-        ):
-            prior_bond = None
-        elif resdef._prior_bond_leaving_atoms.isdisjoint(matched_atoms):
-            prior_bond = (
-                neighbouring_atoms[resdef._prior_bond_partner_atom + "_PRIOR"],
-                matched_atoms[resdef._prior_bond_linking_atom],
-            )
-        else:
-            assert False, "this is not a valid mapping"
-
-        if (  # nofmt
-            resdef.linking_bond is None
-            or resdef._posterior_bond_leaving_atoms.issubset(matched_atoms)
-        ):
-            posterior_bond = None
-        elif resdef._posterior_bond_leaving_atoms.isdisjoint(matched_atoms):
-            posterior_bond = (
-                matched_atoms[resdef._posterior_bond_linking_atom],
-                neighbouring_atoms[resdef._posterior_bond_partner_atom + "_POSTERIOR"],
-            )
-        else:
-            assert False
-
-        if (  # nofmt
-            resdef.crosslink is None
-            or resdef._crosslink_leaving_atoms.issubset(matched_atoms)
-        ):
-            crosslink = None
-        elif resdef._crosslink_leaving_atoms.isdisjoint(matched_atoms):
-            crosslink = (
-                matched_atoms[resdef._crosslink_linking_atom],
-                neighbouring_atoms[resdef._crosslink_partner_atom + "_CROSSLINK"],
-            )
-        else:
-            assert False
-
-        return cls(
-            residue_definition=resdef,
-            index_to_atomdef={k: v for k, v in atom_mapping.items()},
-            vsite_idcs=(),
-            prior_bond_idcs=prior_bond,
-            posterior_bond_idcs=posterior_bond,
-            crosslink_idcs=crosslink,
-        )
